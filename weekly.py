@@ -379,9 +379,19 @@ def summary_period_icon(hours, start, end, sunrise, sunset, fog):
     agreement = fog[(fog >= lit_start) & (fog < lit_end)]
     hour = pd.Timedelta(hours=1)
     if agreement.isin(agreement + hour).any():
+        sunshine = sunshine_seconds(hours, lit_start, lit_end)
+        if sunshine >= 45 * 60:
+            sun = station_icon('ciel_clair')
+            mist = station_icon('brouillard')
+            symbol = (
+                '<span class="fog-sun" aria-hidden="true">'
+                f'<img src="data:image/png;base64,{sun}" alt="">'
+                f'<img src="data:image/png;base64,{mist}" alt=""></span>'
+            )
+            return weather_icon(symbol, 'Brouillard et éclaircies')
         fog_duration = sum((min(at + hour, lit_end) - at).total_seconds() for at in agreement)
         half_daylight = (lit_end - lit_start).total_seconds() / 2
-        if fog_duration > half_daylight and sunshine_seconds(hours, lit_start, lit_end) < half_daylight:
+        if fog_duration > half_daylight and sunshine < half_daylight:
             return fog_icon()
     return period_summary_icon(hours, start, end, sunrise, sunset, None,
                                representative=True, station_style=True)

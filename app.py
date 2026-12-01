@@ -97,6 +97,10 @@ CSS = '''
 .weather-icon{--icon-size:25px;width:var(--icon-size);height:var(--icon-size);font-size:var(--icon-size);
     display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;line-height:1}
 .weather-icon img{width:100%;height:100%;object-fit:contain}
+.fog-sun{position:relative;display:block;width:100%;height:100%}
+.fog-sun img{position:absolute;height:auto}
+.fog-sun img:first-child{width:62%;top:0;right:0}
+.fog-sun img:last-child{width:79%;bottom:0;left:0}
 .moon-cloud{position:relative;width:1em;height:1em;display:inline-block;line-height:1}
 .moon-cloud span{position:absolute}
 .moon-cloud span:first-child{font-size:.83em;top:0;left:0}
