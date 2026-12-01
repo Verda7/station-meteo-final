@@ -366,21 +366,28 @@ def summary_period_icon(hours, start, end, sunrise, sunset, fog):
         return weather_icon('🌧️', 'Précipitations verglaçantes')
     if codes.isin([71, 73, 75, 77, 85, 86]).any() or amounts.get('snow', pd.Series(dtype=float)).sum() >= 0.1:
         return weather_icon('🌨️', 'Neige')
+    lit_start, lit_end = max(start, sunrise), min(end, sunset)
+    sunshine = sunshine_seconds(hours, lit_start, lit_end)
+    has_clear_spells = sunshine >= 45 * 60
     rain = amounts['rain']
     if codes.isin([65, 82]).any() or rain.max() >= 4:
         return weather_icon('🌧️', 'Pluie forte', 'pluie_forte')
     if codes.isin([63, 81]).any() or rain.max() >= 1:
+        if has_clear_spells:
+            return weather_icon('🌦️', 'Pluie modérée et éclaircies', 'eclaircies_pluie')
         return weather_icon('🌧️', 'Pluie modérée', 'pluie_moderee')
     if codes.isin([51, 53, 55]).any():
+        if has_clear_spells:
+            return weather_icon('🌦️', 'Bruine et éclaircies', 'eclaircies_pluie')
         return weather_icon('🌦️', 'Bruine', 'bruine')
     if codes.isin([61, 80]).any() or rain.sum(min_count=1) >= 0.05:
+        if has_clear_spells:
+            return weather_icon('🌦️', 'Pluie faible et éclaircies', 'eclaircies_pluie')
         return weather_icon('🌧️', 'Pluie faible', 'pluie_faible')
-    lit_start, lit_end = max(start, sunrise), min(end, sunset)
     agreement = fog[(fog >= lit_start) & (fog < lit_end)]
     hour = pd.Timedelta(hours=1)
     if agreement.isin(agreement + hour).any():
-        sunshine = sunshine_seconds(hours, lit_start, lit_end)
-        if sunshine >= 45 * 60:
+        if has_clear_spells:
             sun = station_icon('ciel_clair')
             mist = station_icon('brouillard')
             symbol = (
@@ -393,6 +400,10 @@ def summary_period_icon(hours, start, end, sunrise, sunset, fog):
         half_daylight = (lit_end - lit_start).total_seconds() / 2
         if fog_duration > half_daylight and sunshine < half_daylight:
             return fog_icon()
+    if has_clear_spells:
+        if sunshine >= 0.7 * (lit_end - lit_start).total_seconds():
+            return weather_icon('☀️', 'Ensoleillé', 'ciel_clair')
+        return weather_icon('🌤️', 'Éclaircies', 'partiellement_nuageux')
     return period_summary_icon(hours, start, end, sunrise, sunset, None,
                                representative=True, station_style=True)
 
@@ -414,11 +425,20 @@ def render_summary(week, days, latitude, longitude, fog):
                      for begin, end in periods]
             daily_intervals = preceding_hour_values(hours_with_end, day, next_day)
             precipitation = daily_intervals['rain']
+            daylight_start = max(periods[0][0], sunrise)
+            daylight_end = min(periods[-1][1], sunset)
+            daylight_sun = preceding_hour_values(
+                hours_with_end, daylight_start, pd.Timestamp(daylight_end).ceil('h')
+            )['sun']
+            sun_hours = (
+                sunshine_seconds(hours_with_end, daylight_start, daylight_end) / 3600
+                if daylight_sun.notna().all() else float('nan')
+            )
             weather = ' → '.join(icons)
             cells += [
                 weather,
                 f'{measure(hours.temp.min(), "°")} / {measure(hours.temp.max(), "°")}',
-                f'<span class="mobile-metric">Soleil</span>☀️ {measure(hours.sun.sum(min_count=len(hours)) / 3600, " h", 1)}',
+                f'<span class="mobile-metric">Soleil</span>☀️ {measure(sun_hours, " h", 1)}',
                 f'<span class="mobile-metric">Pluie</span>💧 {measure(precipitation.sum(min_count=len(hours)), " mm", 1)}',
                 f'<span class="mobile-metric">Rafales</span>💨 {measure(daily_intervals.gust.max(), " km/h")}',
             ]
