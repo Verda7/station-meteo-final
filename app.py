@@ -101,6 +101,8 @@ CSS = '''
 .fog-sun img{position:absolute;height:auto}
 .fog-sun img:first-child{width:62%;top:0;right:0}
 .fog-sun img:last-child{width:79%;bottom:0;left:0}
+.weather-with-sun{position:relative;display:block;width:100%;height:100%;line-height:1}
+.weather-with-sun img.sun-badge{position:absolute;width:52%;height:52%;top:-12%;right:-10%}
 .moon-cloud{position:relative;width:1em;height:1em;display:inline-block;line-height:1}
 .moon-cloud span{position:absolute}
 .moon-cloud span:first-child{font-size:.83em;top:0;left:0}

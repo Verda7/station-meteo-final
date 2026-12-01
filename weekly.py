@@ -99,10 +99,17 @@ def whole_degrees(value):
     return f'{rounded} °C'
 
 
-def weather_icon(symbol, label, asset=None):
+def weather_icon(symbol, label, asset=None, *, with_sun=False):
     title = html.escape(label)
     if asset:
         symbol = f'<img src="data:image/png;base64,{station_icon(asset)}" alt="">'
+    if with_sun:
+        sun = station_icon('ciel_clair')
+        symbol = (
+            '<span class="weather-with-sun" aria-hidden="true">'
+            f'{symbol}<img class="sun-badge" src="data:image/png;base64,{sun}" alt=""></span>'
+        )
+        title += ' et éclaircies'
     return f'<span class="weather-icon" role="img" aria-label="{title}" title="{title}">{symbol}</span>'
 
 
@@ -360,18 +367,18 @@ def sunshine_seconds(hours, start, end):
 def summary_period_icon(hours, start, end, sunrise, sunset, fog):
     codes = hours.loc[(hours.index >= start) & (hours.index < end), 'code']
     amounts = preceding_hour_values(hours, start, end)
-    if codes.ge(95).any():
-        return weather_icon('⛈️', 'Orages', 'orage')
-    if codes.isin([56, 57, 66, 67]).any():
-        return weather_icon('🌧️', 'Précipitations verglaçantes')
-    if codes.isin([71, 73, 75, 77, 85, 86]).any() or amounts.get('snow', pd.Series(dtype=float)).sum() >= 0.1:
-        return weather_icon('🌨️', 'Neige')
     lit_start, lit_end = max(start, sunrise), min(end, sunset)
     sunshine = sunshine_seconds(hours, lit_start, lit_end)
     has_clear_spells = sunshine >= 45 * 60
+    if codes.ge(95).any():
+        return weather_icon('⛈️', 'Orages', 'orage', with_sun=has_clear_spells)
+    if codes.isin([56, 57, 66, 67]).any():
+        return weather_icon('🌧️', 'Précipitations verglaçantes', with_sun=has_clear_spells)
+    if codes.isin([71, 73, 75, 77, 85, 86]).any() or amounts.get('snow', pd.Series(dtype=float)).sum() >= 0.1:
+        return weather_icon('🌨️', 'Neige', with_sun=has_clear_spells)
     rain = amounts['rain']
     if codes.isin([65, 82]).any() or rain.max() >= 4:
-        return weather_icon('🌧️', 'Pluie forte', 'pluie_forte')
+        return weather_icon('🌧️', 'Pluie forte', 'pluie_forte', with_sun=has_clear_spells)
     if codes.isin([63, 81]).any() or rain.max() >= 1:
         if has_clear_spells:
             return weather_icon('🌦️', 'Pluie modérée et éclaircies', 'eclaircies_pluie')
@@ -403,7 +410,7 @@ def summary_period_icon(hours, start, end, sunrise, sunset, fog):
     if has_clear_spells:
         if sunshine >= 0.7 * (lit_end - lit_start).total_seconds():
             return weather_icon('☀️', 'Ensoleillé', 'ciel_clair')
-        return weather_icon('🌤️', 'Éclaircies', 'partiellement_nuageux')
+        return weather_icon('🌤️', 'Éclaircies', 'peu_nuageux')
     return period_summary_icon(hours, start, end, sunrise, sunset, None,
                                representative=True, station_style=True)
 
