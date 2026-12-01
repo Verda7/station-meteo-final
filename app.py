@@ -1,872 +1,736 @@
-import streamlit as st
+"""Météo Alertes — Belgique. © 2026 David Vergucht.
+Application Streamlit de surveillance météorologique locale.
+"""
+from __future__ import annotations
+import html
+import math
+from datetime import timezone
+from zoneinfo import ZoneInfo
 import pandas as pd
-import numpy as np
 import requests
-import streamlit.components.v1 as components
-from streamlit_autorefresh import st_autorefresh
+import streamlit as st
+from streamlit.components.v1 import iframe
+from streamlit_searchbox import st_searchbox
+from weekly import (confirmed_fog_hours, ensemble, fog_levels, hero as render_forecast_hero,
+                    render_charts, render_day, render_summary)
+from localities import DEFAULT_LOCALITY, search_localities
+from observations import (belgian_reports, charleroi_feel, closest_temperature,
+                          nearby_observation, network_readings, reves_reading)
+from reves_sky import REVES_COORDINATES, reves_banner_sky
+from solar_display import daylight_times, sky_background
+from satellite import satellite_sky
+from official import COLORS as IRM_COLORS, COLOR_INDICATORS, ZONES, current_warnings, official_feed
+from xml.etree.ElementTree import ParseError
 
-from reves_live import banner_sky, banner_values
+BELGIAN_TIME = ZoneInfo('Europe/Brussels')
+ICE_RISK_LABEL = 'Givre / Plaques de glace / Verglas'
+FROST_LEVELS = ('Aucun risque', 'Faible', 'Modéré', 'Fort', 'Sévère')
+PUBLIC_RISKS = {
+    'verglas': 'Le risque de givre ou de plaques de glace est également présent.',
+    'brouillard': 'De la brume ou du brouillard pourrait localement réduire la visibilité.',
+    'neige': 'Des chutes de neige sont à prévoir par endroits.',
+    'vent': 'De fortes rafales de vent sont à prévoir.',
+    'pluie': 'Les modèles signalent un risque de fortes précipitations.',
+    'orage': 'Des orages pourraient se développer localement.',
+}
 
-st.set_page_config(page_title="Station Météo — Frasnes / Rèves", page_icon="⛈️", layout="wide")
-
-# Auto-refresh toutes les 10 minutes
-st_autorefresh(interval=600000, key="meteo_refresh")
-
-st.title("⛈️ Station Météo — Frasnes / Rèves")
-
-LAT_DEFAULT = 50.5384
-LON_DEFAULT = 4.4523
-REVES_URL = "https://reves.meteo-be.net/"
-
-HOURLY = [
-    "temperature_2m","apparent_temperature","precipitation","precipitation_probability",
-    "weather_code","cloud_cover","cloud_cover_low","cloud_cover_mid","cloud_cover_high",
-    "wind_speed_10m","wind_gusts_10m","wind_direction_10m","relative_humidity_2m",
-    "dew_point_2m","pressure_msl","visibility","uv_index","cape","freezing_level_height"
-]
-
+TZ = BELGIAN_TIME
 MODELS = {
-    "Best match Open-Meteo": "best_match",
-
-    # Haute résolution Belgique / nord France
-    "AROME France HD": "meteofrance_arome_france_hd",
-    "AROME France": "meteofrance_arome_france",
-    "ICON-D2": "icon_d2",
-    "ICON-EU": "icon_eu",
-    "ICON Global": "icon_global",
-    "HARMONIE KNMI": "knmi_harmonie_arome_europe",
-    "HARMONIE DMI": "dmi_harmonie_arome_europe",
-
-    # Globaux / longue échéance
-    "GFS Global": "gfs_global",
-    "ECMWF IFS 0.4°": "ecmwf_ifs04",
+    'AROME France HD': ('forecast', 'meteofrance_arome_france_hd'),
+    'ICON-D2': ('forecast', 'dwd_icon_d2_native'),
+    'ECMWF IFS 9 km': ('forecast', 'ecmwf_ifs'),
+    'ECMWF IFS 0,25°': ('forecast', 'ecmwf_ifs025'),
+    'ICON-EU': ('forecast', 'dwd_icon_eu_native'),
+    'ICON Global': ('forecast', 'icon_global'),
+}
+CONDITION_MODELS = ('AROME France HD', 'ICON-D2')
+OPENING_MODELS = ('AROME France HD', 'ICON-D2', 'ECMWF IFS 0,25°', 'ICON Global')
+WEEKLY_MODELS = ('AROME France HD', 'ICON-D2', 'ECMWF IFS 9 km', 'ECMWF IFS 0,25°', 'ICON-EU')
+VIGILANCE_MODELS = tuple(name for name in WEEKLY_MODELS if name != 'ECMWF IFS 9 km')
+# Minimum local inspiré des cumuls de référence de l’IRM, en mm sur 1 h, 6 h et 24 h.
+RAIN_THRESHOLDS = ((20, 20, 25), (31, 41, 51), (50, 60, 100))
+RADAR_URL = 'https://www.meteo.be/fr/meteo/previsions/precipitations'
+TEMPERATURE_MAP = 'https://maps.meteo-be.net/temperature/recent/bel-m/_latest.fr.png'
+REVES_WEBCAM = 'https://cams.meteo-be.net/reves/default/_latest.jpg'
+PARAMS = {
+    'temperature_2m':'temp', 'apparent_temperature':'feel', 'sunshine_duration':'sun', 'relative_humidity_2m':'rh',
+    'dew_point_2m':'dew', 'precipitation':'rain', 'snowfall':'snow',
+    'precipitation_probability':'rain_probability', 'wind_speed_10m':'wind', 'wind_gusts_10m':'gust',
+    'is_day':'daylight', 'cloud_cover_low':'lowcloud', 'cloud_cover_mid':'midcloud',
+    'cloud_cover_high':'highcloud', 'cloud_cover':'cloud',
+    'visibility':'visibility', 'weather_code':'code',
+    'soil_temperature_0cm':'ground', 'rain':'liquid', 'showers':'showers', 'cape':'cape',
+}
+EVENTS = [
+    ('gel','❄️','Gel de l’air'),('gel_sol','❄️','Gel au sol'),
+    ('verglas','🧊',ICE_RISK_LABEL),
+    ('neige','🌨️','Neige'),('vent','💨','Vent violent'),
+    ('pluie','🌧️','Fortes pluies'),('orage','⛈️','Orages'),
+    ('brouillard','🌫️','Brouillard'),
+]
+LEVELS = ('Aucun risque', 'Faible', 'Modéré', 'Élevé', 'Très élevé')
+FROST_KEYS = {'gel', 'gel_sol'}
+FROST_CRITERIA = 'Faible dès 0 °C, modéré dès −5 °C, fort dès −10 °C et sévère dès −15 °C.'
+CSS = '''
+<style>
+.block-container{max-width:1160px;padding-bottom:2rem}
+[data-testid="stMainBlockContainer"], .block-container{padding-top:3.5rem!important}
+#MainMenu,footer{visibility:hidden}
+[data-testid="stToolbar"]{display:none}
+[data-testid="stHeader"]{background:transparent}
+.hero{background:linear-gradient(160deg,#2563eb 0%,#1e3a8a 46%,#020617 100%);color:white;
+    border-radius:30px;padding:30px 26px 20px;margin:0 0 14px;box-shadow:0 14px 30px #0005}
+.hero.hero-dusk{background:linear-gradient(160deg,#24558a,#224b83 52%,#071735)}
+.hero.hero-night{background:linear-gradient(160deg,#122750,#101d3d 63%,#020617)}
+.veil-icon{position:relative;display:inline-block;line-height:1.1}
+.veil-icon::after{content:"";position:absolute;left:7%;right:3%;top:44%;height:30%;
+    background:linear-gradient(to bottom,#f0f6ffa8 0 27%,transparent 27% 42%,#e5eef8cf 42% 71%,transparent 71% 82%,#eef5ff9c 82%);border-radius:50%;pointer-events:none}
+.hero h1{font-size:34px;line-height:1.15;margin:0 0 10px;padding:0;color:#fff!important;font-weight:950}
+.hero .sub{color:#e2e8fa;font-size:12px;margin:0}
+.hero .hero-location{font-size:16px;font-weight:650;line-height:1.35;margin:0 0 8px}
+.hero .hero-heading{font-size:16px;color:#e2e8fa;margin:9px 0 16px}
+.forecast-current{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 10px}
+.forecast-current .weather-icon{--icon-size:clamp(62px,21vw,82px);flex:0 0 auto}
+.forecast-feel{font-size:21px;margin:6px 0 10px}
+.forecast-temperature{font-size:clamp(46px,17vw,68px);line-height:1;font-weight:950;white-space:nowrap}
+.forecast-condition{font-size:17px}
+.weather-icon{--icon-size:25px;width:var(--icon-size);height:var(--icon-size);font-size:var(--icon-size);
+    display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;line-height:1}
+.weather-icon img{width:100%;height:100%;object-fit:contain}
+.moon-cloud{position:relative;width:1em;height:1em;display:inline-block;line-height:1}
+.moon-cloud span{position:absolute}
+.moon-cloud span:first-child{font-size:.83em;top:0;left:0}
+.moon-cloud span:last-child{right:0;bottom:0;font-size:.55em}
+.moon-cloud.larger-cloud span:last-child{font-size:.78em}
+.day-periods{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.day-period,.day-card{background:linear-gradient(145deg,#2e5d98,#244775);
+    border:1px solid #6e91bd;color:#fff;text-align:center}
+.day-period{display:flex;flex-direction:column;align-items:center;gap:7px;padding:11px 2px;
+    border-radius:14px}
+.day-period strong{font-size:clamp(10px,3.1vw,15px)}
+.day-period .period-date{font-size:.76rem;color:#dbeaff}
+.day-period .weather-icon{--icon-size:clamp(28px,9vw,42px)}
+.day-period .period-temperature,.day-period .period-feel{font-size:.86rem;line-height:1.35;color:#e2e8fa}
+.day-period .period-temperature b{display:block;color:#fff;font-size:1.12rem;font-variant-numeric:tabular-nums}
+@media(max-width:520px){.day-periods{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.day-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.day-card{border-radius:18px;padding:13px}
+.day-card b{display:block;font-size:16px}.day-card strong{display:block;font-size:22px;margin-top:7px}
+.temperature-map{max-width:900px;margin:auto;overflow:auto;max-height:72vh;overscroll-behavior:contain}
+.temperature-map img{display:block;max-width:none;height:auto}
+.temperature-map.is-fit{max-height:none;overflow:visible}
+.temperature-map.is-fit img{max-height:72vh;object-fit:contain}
+.forecast-day{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));align-items:center;
+    background:linear-gradient(115deg,#153b78,#12274b);color:white;border:1px solid #648cc189;
+    border-radius:16px;padding:12px;margin-bottom:6px;text-align:center;font-size:14px;gap:8px}
+.forecast-day > div:not(:first-child){border-left:1px solid #aac8ef55;padding-left:6px}
+.forecast-day .mobile-metric{display:none}
+@media(max-width:600px){
+    .forecast-day{grid-template-columns:.74fr 1.13fr .99fr .89fr 1.08fr 1.27fr;
+        gap:0;padding:9px 4px;min-height:56px;font-size:clamp(9px,2.9vw,13px);
+        -webkit-text-size-adjust:none;text-size-adjust:none;font-variant-numeric:tabular-nums}
+    .forecast-day > div{padding:0 2px;line-height:1.25;overflow-wrap:normal}
+    .forecast-day > div:not(:first-child){padding-left:2px}
+    .forecast-day > div:nth-child(2){white-space:normal}
+    .forecast-day .weather-icon{--icon-size:clamp(15px,4.2vw,22px)}
+    .forecast-day > div:nth-child(3){font-weight:750}
+    .forecast-day > div:nth-child(n+3){white-space:nowrap}
+    .forecast-day > div:nth-child(2):last-child{grid-column:span 5;white-space:normal}
+}
+.risk{background:rgba(120,145,165,.07);border:1px solid rgba(135,153,176,.22);border-radius:17px;padding:16px 17px;margin:0 0 11px}
+.risk .top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.risk .name{font-weight:800;font-size:17px}
+.risk .desc{font-size:13px;opacity:.82;margin-top:9px;line-height:1.5}
+.risk .times{font-size:12px;opacity:.84;margin-top:9px}
+.pill{display:inline-block;border-radius:100px;padding:5px 11px;font-weight:800;font-size:11px;white-space:nowrap}
+.pill-none{background:#2f9c7830;color:#46b994}.pill-low{background:#62a7e52b;color:#62a7e5}
+.pill-mid{background:#d6a22d30;color:#d9a53b}.pill-high{background:#e16a3630;color:#f38a58}
+.pill-extreme{background:#d44e6430;color:#f47d91}
+.mini{border:1px solid rgba(135,153,176,.25);border-radius:15px;padding:15px 14px;background:rgba(125,144,166,.06);min-height:108px}
+.mini .label{font-size:12px;opacity:.72}.mini .value{font-size:clamp(21px,4vw,28px);font-weight:850;margin:7px 0 3px}.mini .hint{font-size:11px;opacity:.65}
+.section{font-weight:800;font-size:19px;margin:19px 0 12px}
+.note{font-size:12px;opacity:.75;line-height:1.6}
+@media(max-width:650px), (max-width:950px) and (pointer:coarse){
+    [data-testid="stMainBlockContainer"],.block-container{padding:2.3rem 10px 2rem!important}
+    .hero{padding:27px clamp(15px,5.6vw,22px) 20px}
+    .day-cards{grid-template-columns:1fr}
+    .risk{padding:13px}.risk .name{font-size:15px}.mini{padding:12px;min-height:99px}
 }
 
-METAR_STATIONS = {
-    "Charleroi / Brussels South — EBCI": "EBCI",
-    "Bruxelles / Zaventem — EBBR": "EBBR",
-    "Liège — EBLG": "EBLG",
-    "Florennes — EBFS": "EBFS",
-    "Beauvechain — EBBE": "EBBE",
-    "Chièvres — EBCV": "EBCV",
+.st-key-bulletin_card {
+    container-type: inline-size;
+    padding: 16px;
+    background: linear-gradient(155deg, #fff0d5 0%, #f6e2bf 45%, #ead1a7 100%);
+    border: 1px solid #d5ae70;
+    border-radius: 22px;
+    box-shadow: 0 10px 26px #3a291a38;
+    overflow: hidden;
 }
-
-def clean_numeric(df):
-    df = df.copy()
-    for col in df.columns:
-        if col == "time" or col == "modele" or col in ["temps","type_nuages"]:
-            continue
-        df[col] = pd.to_numeric(df[col], errors="ignore")
-    return df
-
-def display_table(df, decimals=1):
-    """Formate uniquement une copie pour l'affichage. Ne modifie jamais les calculs."""
-    out = df.copy()
-    for col in out.columns:
-        if pd.api.types.is_numeric_dtype(out[col]):
-            if col == "pressure_msl" or col == "pression_hPa_moyenne":
-                out[col] = out[col].apply(lambda x: "" if pd.isna(x) else f"{float(x):.{decimals}f} hPa")
-            else:
-                out[col] = out[col].apply(lambda x: "" if pd.isna(x) else f"{float(x):.{decimals}f}")
-    return out.rename(columns={"pressure_msl": "pression_hPa"})
-
-def deg_to_compass(deg):
-    """Convertit une direction en degrés vers N, NE, E, SE, S, SO, O, NO."""
-    try:
-        if pd.isna(deg):
-            return ""
-        deg = float(deg) % 360
-    except Exception:
-        return ""
-    dirs = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"]
-    ix = int((deg + 22.5) // 45) % 8
-    return dirs[ix]
+.st-key-bulletin_card .bulletin-title {
+    color: #000;
+    text-align: center;
+    font-weight: 800;
+    font-size: clamp(10px, 4.3vw, 24px);
+    font-size: min(5cqi, 24px);
+    white-space: nowrap;
+    line-height: 1.3;
+}
+/* Clear the Streamlit editor wrappers as well as the native input. */
+.st-key-bulletin_card .bulletin-body {
+    margin-top: 1.58em;
+    color: #000;
+    text-align: left;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 16px;
+    line-height: 1.58;
+}
+</style>
+'''
+st.set_page_config(page_title='Météo Alertes | Belgique',page_icon='⚠️',layout='wide')
+st.markdown(CSS,unsafe_allow_html=True)
 
 
-def weather_text(code):
-    try:
-        code = int(code)
-    except Exception:
-        return "indéterminé"
-    mapping = {
-        0:"ciel clair",1:"peu nuageux",2:"partiellement nuageux",3:"couvert",
-        45:"brouillard",48:"brouillard givrant",51:"bruine faible",53:"bruine",55:"bruine forte",
-        61:"pluie faible",63:"pluie",65:"pluie forte",71:"neige faible",73:"neige",75:"neige forte",
-        80:"averses faibles",81:"averses",82:"averses fortes",95:"orage",96:"orage avec grêle",99:"orage violent avec grêle"
+def make_public_bulletin(alerts, start, end, locality_label):
+    levels = {
+        key: max(
+            (event['level'] for event in events
+             if event['start'] < end and event['end'] > start),
+            default=0,
+        )
+        for key, events in alerts.items()
     }
-    return mapping.get(code, "variable")
+    air, ground = levels.get('gel', 0), levels.get('gel_sol', 0)
+    sentences = []
+    if air and air == ground:
+        sentences.append(f'un risque de gel {FROST_LEVELS[air].lower()} dans l’air et au sol.')
+    elif air or ground:
+        frost = [
+            f'un risque de gel {FROST_LEVELS[level].lower()} {label}'
+            for level, label in ((air, 'dans l’air'), (ground, 'au sol'))
+            if level
+        ]
+        sentences.append(' et '.join(frost) + '.')
 
-def dominant_cloud(row):
-    vals = {}
-    for label, col in [("bas","cloud_cover_low"),("moyens","cloud_cover_mid"),("hauts","cloud_cover_high")]:
-        v = row.get(col, 0)
-        if pd.isna(v):
-            v = 0
-        vals[label] = float(v)
-    if max(vals.values()) < 20:
-        return "peu de nuages"
-    return "nuages " + max(vals, key=vals.get) + " dominants"
-
-def compute_scores(df):
-    d = df.copy()
-
-    for col in HOURLY:
-        if col not in d.columns:
-            d[col] = np.nan
-
-    for col in [c for c in HOURLY if c != "weather_code"]:
-        d[col] = pd.to_numeric(d[col], errors="coerce")
-
-    # Ne jamais remplacer la pression manquante par 0,
-    # sinon la moyenne multi-modèles devient artificiellement trop basse.
-    if "pressure_msl" in d.columns:
-        d["pressure_msl"] = pd.to_numeric(d["pressure_msl"], errors="coerce")
-
-    # Sauvegarder les valeurs manquantes avant remplissage.
-    # Important : elles ne doivent PAS compter comme 0 dans la moyenne multi-modèles.
-    base_weather_cols = [
-        "temperature_2m","apparent_temperature","precipitation","precipitation_probability",
-        "cloud_cover","cloud_cover_low","cloud_cover_mid","cloud_cover_high",
-        "wind_speed_10m","wind_gusts_10m","wind_direction_10m","relative_humidity_2m",
-        "dew_point_2m","visibility","uv_index","cape","freezing_level_height"
-    ]
-    missing_masks = {col: d[col].isna() for col in base_weather_cols if col in d.columns}
-
-    # Pour les calculs de scores uniquement, on utilise des copies remplies.
-    for col in base_weather_cols:
-        if col in d.columns:
-            d[col] = d[col].fillna(0)
-
-    d["temps"] = d["weather_code"].apply(weather_text)
-    d["type_nuages"] = d.apply(dominant_cloud, axis=1)
-    d["ensoleillement_score"] = (100 - d["cloud_cover"]).clip(0,100)
-
-    d["score_orage"] = (
-        (d["cape"]/30).clip(0,45)
-        + (d["precipitation"]*8).clip(0,30)
-        + ((d["wind_gusts_10m"]-30)*0.7).clip(0,25)
-        + ((d["relative_humidity_2m"]-55)*0.25).clip(0,10)
-    ).clip(0,100).round(1)
-
-    d["score_pluie_intense"] = ((d["precipitation"]*15) + (d["precipitation_probability"]*0.4)).clip(0,100).round(1)
-
-    freezing = d["freezing_level_height"].replace(0, np.nan).fillna(2500)
-    d["score_grele"] = (
-        (d["cape"]/45).clip(0,45)
-        + ((4500-freezing)/60).clip(0,25)
-        + (d["wind_gusts_10m"]/3).clip(0,30)
-    ).clip(0,100).round(1)
-
-    d["grele_estimee_cm"] = np.where(d["score_grele"] < 35, 0, ((d["score_grele"]-30)/18).clip(0,6)).round(1)
-
-    d["score_tornade_approximatif"] = (
-        (d["cape"]/80).clip(0,30)
-        + ((d["wind_gusts_10m"]-45)*0.8).clip(0,35)
-        + ((d["dew_point_2m"]-12)*2).clip(0,20)
-    ).clip(0,100).round(1)
-
-    d["risque_downburst"] = (
-        ((d["wind_gusts_10m"]-50)*1.2).clip(0,45)
-        + ((d["temperature_2m"]-20)*1.2).clip(0,25)
-        + ((100-d["relative_humidity_2m"])*0.25).clip(0,20)
-        + (d["cape"]/120).clip(0,10)
-    ).clip(0,100).round(1)
-
-    d["risque_supercellule"] = (
-        (d["cape"]/60).clip(0,35)
-        + ((d["wind_gusts_10m"]-45)*0.8).clip(0,35)
-        + ((d["dew_point_2m"]-12)*1.5).clip(0,20)
-        + ((4500-freezing)/150).clip(0,10)
-    ).clip(0,100).round(1)
-
-    d["direction_vent"] = d["wind_direction_10m"].apply(deg_to_compass)
-
-    # Restaurer les valeurs météo manquantes en NaN pour que la moyenne ignore ces modèles.
-    for col, mask in missing_masks.items():
-        if col in d.columns:
-            d.loc[mask, col] = np.nan
-
-    # Restaurer les valeurs météo manquantes avant moyenne multi-modèles.
-    if "missing_masks" in locals():
-        for col, mask in missing_masks.items():
-            if col in d.columns:
-                d.loc[mask, col] = np.nan
-
-    return d.loc[:, ~d.columns.duplicated()].copy()
-
-def fetch_model(lat, lon, days, name, code):
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "hourly": ",".join(HOURLY),
-        "forecast_days": min(days + 1, 16),
-        "timezone": "Europe/Brussels",
-        "wind_speed_unit": "kmh"
-    }
-    if code != "best_match":
-        params["models"] = code
-
-    r = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=25)
-    r.raise_for_status()
-    data = r.json()
-
-    if "hourly" not in data:
-        return pd.DataFrame()
-
-    df = pd.DataFrame(data["hourly"])
-    if "time" not in df.columns:
-        return pd.DataFrame()
-
-    df["time"] = pd.to_datetime(df["time"])
-    df["modele"] = name
-    return compute_scores(df)
-
-@st.cache_data(ttl=900)
-def load_forecast(lat, lon, days, selected):
-    frames = []
-    errors = []
-
-    for name in selected:
-        try:
-            f = fetch_model(lat, lon, days, name, MODELS[name])
-            if not f.empty:
-                frames.append(f)
-        except Exception as e:
-            errors.append(f"{name}: {str(e)[:180]}")
-
-    if not frames:
-        return pd.DataFrame(), pd.DataFrame(), errors
-
-    all_df = pd.concat(frames, ignore_index=True)
-    all_df = all_df.loc[:, ~all_df.columns.duplicated()].copy()
-
-    numeric_cols = all_df.select_dtypes(include=[np.number]).columns.tolist()
-    avg = all_df.groupby("time", as_index=False)[numeric_cols].mean()
-
-    text = all_df.drop_duplicates("time")[["time","temps","type_nuages"]]
-    avg = avg.merge(text, on="time", how="left")
-    if "wind_direction_10m" in avg.columns:
-        avg["direction_vent"] = avg["wind_direction_10m"].apply(deg_to_compass)
-    avg["modele"] = "Moyenne multi-modèles"
-
-    for c in avg.select_dtypes(include=[np.number]).columns:
-        avg[c] = avg[c].round(1)
-    for c in all_df.select_dtypes(include=[np.number]).columns:
-        all_df[c] = all_df[c].round(1)
-
-    return avg.loc[:, ~avg.columns.duplicated()].copy(), all_df, errors
-
-@st.cache_data(ttl=300)
-def fetch_metar(station):
-    url = "https://aviationweather.gov/api/data/metar"
-    params = {"ids": station, "format": "json", "hours": 2}
-    try:
-        r = requests.get(url, params=params, timeout=10)
-        if r.status_code == 204:
-            return None, "Pas de METAR disponible pour le moment."
-        r.raise_for_status()
-        data = r.json()
-        if not data:
-            return None, "Pas de METAR disponible pour le moment."
-        return data[0], None
-    except requests.exceptions.Timeout:
-        return None, "Le serveur METAR aviationweather.gov ne répond pas assez vite. Réessaie plus tard ou clique sur Actualiser."
-    except requests.exceptions.RequestException as e:
-        return None, f"METAR temporairement indisponible : {e}"
-    except Exception as e:
-        return None, f"Erreur METAR : {e}"
-
-def kts_to_kmh(x):
-    try:
-        return round(float(x) * 1.852, 1)
-    except Exception:
+    for key, sentence in PUBLIC_RISKS.items():
+        if levels.get(key, 0):
+            sentences.append(sentence.replace(' également', '') if not sentences else sentence)
+    if not sentences:
         return None
 
-def metar_card(metar):
-    if not metar:
-        return
-    cols = st.columns(5)
-    cols[0].metric("Station", metar.get("icaoId","?"))
-    cols[1].metric("Temp.", f"{metar.get('temp','?')} °C")
-    cols[2].metric("Point rosée", f"{metar.get('dewp','?')} °C")
-    cols[3].metric("Vent", f"{kts_to_kmh(metar.get('wspd')) or '?'} km/h")
-    cols[4].metric("Visibilité", f"{metar.get('visib','?')} SM")
-    st.code(metar.get("rawOb","METAR non disponible"))
-
-def daily_summary(df):
-    d = df.copy()
-
-    # sécurité : s'assurer que les colonnes restent numériques
-    numeric_needed = [
-        "temperature_2m","apparent_temperature","precipitation","precipitation_probability",
-        "cloud_cover","ensoleillement_score","wind_speed_10m","wind_gusts_10m",
-        "relative_humidity_2m","pressure_msl","score_orage","score_grele",
-        "score_tornade_approximatif","risque_downburst","risque_supercellule"
-    ]
-
-    for c in numeric_needed:
-        if c not in d.columns:
-            d[c] = np.nan if c == "pressure_msl" else 0
-        d[c] = pd.to_numeric(d[c], errors="coerce")
-        if c != "pressure_msl":
-            d[c] = d[c].fillna(0)
-
-    d["date"] = pd.to_datetime(d["time"]).dt.date
-
-    ag = d.groupby("date").agg(
-        temp_min=("temperature_2m","min"),
-        temp_max=("temperature_2m","max"),
-        ressenti_min=("apparent_temperature","min"),
-        ressenti_max=("apparent_temperature","max"),
-        pluie_totale_mm=("precipitation","sum"),
-        proba_pluie_max=("precipitation_probability","max"),
-        nuages_moyens_pct=("cloud_cover","mean"),
-        soleil_score_moyen=("ensoleillement_score","mean"),
-        vent_max=("wind_speed_10m","max"),
-        direction_vent_moyenne=("wind_direction_10m","mean"),
-        rafales_max=("wind_gusts_10m","max"),
-        humidite_moyenne=("relative_humidity_2m","mean"),
-        pression_hPa_moyenne=("pressure_msl","mean"),
-        score_orage_max=("score_orage","max"),
-        score_grele_max=("score_grele","max"),
-        score_tornade_max=("score_tornade_approximatif","max"),
-        downburst_max=("risque_downburst","max"),
-        supercellule_max=("risque_supercellule","max")
-    ).reset_index()
-
-    if "direction_vent_moyenne" in ag.columns:
-        ag["direction_vent"] = ag["direction_vent_moyenne"].apply(deg_to_compass)
-        # Placer direction_vent juste après vent_max
-        cols = list(ag.columns)
-        if "direction_vent" in cols and "rafales_max" in cols:
-            cols.remove("direction_vent")
-            cols.insert(cols.index("rafales_max") + 1, "direction_vent")
-            ag = ag[cols]
-        ag = ag.drop(columns=["direction_vent_moyenne"], errors="ignore")
-
-    for c in ag.select_dtypes(include=[np.number]).columns:
-        ag[c] = ag[c].round(1)
-
-    return ag
-
-def alert_level(row):
-    alerts = []
-    if row.get("score_orage",0) >= 70:
-        alerts.append(("⛈️ Orage fort", "Score orage élevé"))
-    if row.get("score_grele",0) >= 60:
-        alerts.append(("🧊 Grêle", f"Grêle estimée jusqu’à {row.get('grele_estimee_cm',0):.1f} cm"))
-    if row.get("score_pluie_intense",0) >= 70:
-        alerts.append(("🌧️ Pluie intense", "Risque de fortes intensités"))
-    if row.get("wind_gusts_10m",0) >= 70:
-        alerts.append(("💨 Rafales fortes", f"{row.get('wind_gusts_10m',0):.0f} km/h"))
-    if row.get("score_tornade_approximatif",0) >= 55:
-        alerts.append(("🌪️ Rotation possible", "Indice tornade indicatif élevé"))
-    if row.get("risque_downburst",0) >= 65:
-        alerts.append(("⬇️ Downburst", "Risque de rafales descendantes"))
-    if row.get("risque_supercellule",0) >= 65:
-        alerts.append(("🌀 Supercellule", "Configuration à surveiller"))
-    return alerts
-
-def color_score(val):
-    try:
-        v = float(str(val).replace(",", ".").split("/")[0])
-    except Exception:
-        return ""
-
-    if v < 20:
-        return "background-color: #1e7f3f; color: white"
-    elif v < 40:
-        return "background-color: #c9a227; color: black"
-    elif v < 60:
-        return "background-color: #d97a1d; color: white"
-    elif v < 80:
-        return "background-color: #c0392b; color: white"
+    hours = round((end.astimezone(timezone.utc) - start.astimezone(timezone.utc)).total_seconds() / 3600)
+    intro = f'Sur les prochaines {hours} heures, '
+    if air or ground:
+        intro += 'les modèles indiquent '
     else:
-        return "background-color: #6c3483; color: white"
+        sentences[0] = sentences[0][0].lower() + sentences[0][1:]
 
-def format_score_columns(df, score_cols):
-    out = df.copy()
-    for c in score_cols:
-        if c in out.columns:
-            out[c] = pd.to_numeric(out[c], errors="coerce").fillna(0).apply(lambda x: f"{x:.1f}/100")
+    precaution = 'La prudence est de mise lors des déplacements'
+    if levels.get('verglas') and levels.get('brouillard'):
+        precaution += ', en particulier là où la visibilité diminue et où la chaussée est humide'
+    elif levels.get('brouillard'):
+        precaution += ', en particulier là où la visibilité diminue'
+    elif levels.get('verglas'):
+        precaution += ', en particulier là où la chaussée est humide'
+
+    return '\n'.join([
+        '⚠️ BULLETIN D’AVERTISSEMENTS ⚠️',
+        '',
+        f'📍 {locality_label}',
+        '',
+        intro + ' '.join(sentences),
+        '',
+        precaution + '.',
+    ])
+
+
+def number(x):
+    if isinstance(x,dict):x=x.get('value')
+    try:
+        v=float(x)
+        return v if math.isfinite(v) else None
+    except (TypeError,ValueError):return None
+
+
+@st.cache_data(ttl=600,show_spinner=False)
+def open_model(endpoint, model, latitude, longitude):
+    url=f'https://api.open-meteo.com/v1/{endpoint}'
+    base={'latitude':latitude,'longitude':longitude,'timezone':'Europe/Brussels','timeformat':'unixtime','forecast_days':8,
+          'models':model,'wind_speed_unit':'kmh','temperature_unit':'celsius','precipitation_unit':'mm'}
+    # Reduce fields progressively: not every model supports every variable.
+    groups=[list(PARAMS),[x for x in PARAMS if x not in ('cloud_cover_mid','cloud_cover_high')],
+            [x for x in PARAMS if x not in ('visibility','dew_point_2m','cloud_cover_low','cloud_cover_mid','cloud_cover_high')],
+            ['temperature_2m','apparent_temperature','sunshine_duration','is_day','relative_humidity_2m','precipitation','rain','snowfall','wind_speed_10m','wind_gusts_10m','weather_code','cloud_cover'],
+            ['temperature_2m','precipitation','wind_gusts_10m']]
+    reasons=[]
+    for group in groups:
+        try:
+            response=requests.get(url,params={**base,'hourly':','.join(group)},timeout=10)
+            data=response.json()
+            if response.status_code!=200 or data.get('error'):
+                reasons.append(str(data.get('reason',f'HTTP {response.status_code}'))[:130]);continue
+            hourly=data.get('hourly') or {}
+            dates=hourly.get('time') or []
+            if not dates:reasons.append('Aucune prévision horaire');continue
+            timestamps = pd.to_datetime(dates, unit='s', utc=True, errors='coerce').tz_convert(TZ)
+            df=pd.DataFrame({'time':timestamps})
+            for api,field in PARAMS.items():
+                values=hourly.get(api)
+                df[field]=pd.to_numeric(pd.Series(values),errors='coerce') if isinstance(values,list) and len(values)==len(dates) else float('nan')
+            return df.dropna(subset=['time']).sort_values('time').reset_index(drop=True)
+        except (requests.RequestException,ValueError,TypeError) as exc:reasons.append(str(exc)[:130])
+    raise ValueError(' / '.join(dict.fromkeys(reasons))[:260])
+
+
+def subset(df,start,end):
+    return df.loc[(df.time>=start)&(df.time<end)].copy().reset_index(drop=True)
+
+
+def series(df,key):
+    if key not in df:return pd.Series(dtype=float)
+    return pd.to_numeric(df[key],errors='coerce').dropna()
+
+
+def aggregate(datasets, key, op, hours):
+    """Calcule une valeur par modèle, en ignorant les données manquantes."""
+    vals = []
+    for name, df in datasets.items():
+        s = series(df, key)
+        if s.empty:
+            continue
+        if op == 'min':
+            value = s.min()
+        elif op == 'max':
+            value = s.max()
+        elif op == 'sum':
+            if len(s) != hours:
+                continue
+            value = s.clip(lower=0).sum()
+        else:
+            raise ValueError(f'Opération non reconnue : {op}')
+        value = number(value)
+        if value is not None:
+            vals.append((name, value))
+    return vals
+
+
+def choose_aggregate(datasets, key, op, method, hours):
+    vals = aggregate(datasets, key, op, hours)
+    if not vals:
+        return None, 0
+    values = [value for _, value in vals]
+    if method == 'Prudente':
+        result = min(values) if op == 'min' else max(values)
+    else:
+        result = sum(values) / len(values)
+    return float(result), len(values)
+
+
+def event_from_frame(df):
+    """Hourly heuristic levels. No claims of observed ice/visibility when unmeasured."""
+    x=df.copy()
+    for col in PARAMS.values():
+        if col not in x:x[col]=float('nan')
+    temp=pd.to_numeric(x.temp,errors='coerce')
+    rain=pd.to_numeric(x.rain,errors='coerce')
+    snow=pd.to_numeric(x.snow,errors='coerce')
+    gust=pd.to_numeric(x.gust,errors='coerce')
+    rh=pd.to_numeric(x.rh,errors='coerce')
+    codes=pd.to_numeric(x.code,errors='coerce')
+    result = {key: pd.Series(0, index=x.index, dtype=int) for key, _, _ in EVENTS if key != 'pluie'}
+    for key, temperatures in [('gel', temp), ('gel_sol', pd.to_numeric(x.ground, errors='coerce'))]:
+        result[key] = pd.Series(0, index=x.index, dtype=int)
+        for level, threshold in enumerate((0, -5, -10, -15), start=1):
+            result[key] = result[key].mask(temperatures <= threshold, level)
+    # Proxy: low air temp + moisture/precipitation; not a measurement of road ice.
+    wet=(rain.fillna(0)>0.05) | (rh>=92)
+    result['verglas']=pd.Series(0,index=x.index,dtype=int).mask((temp<=1)&wet,1).mask((temp<=0)&wet,2).mask((temp<=-2)&(rain.fillna(0)>0.05),3).mask(codes.isin([56,57,66,67]),3)
+    result['neige']=pd.Series(0,index=x.index,dtype=int).mask(snow>0,1).mask(snow>=0.5,2).mask(snow>=2,3).mask(snow>=5,4)
+    result['vent']=pd.Series(0,index=x.index,dtype=int).mask(gust>=60,1).mask(gust>=75,2).mask(gust>=90,3).mask(gust>=110,4)
+    result['orage']=pd.Series(0,index=x.index,dtype=int).mask(codes.isin([95,96,97,99]),2).mask(codes.isin([96,97,99]),3)
+    result['brouillard'] = fog_levels(x)
+    return result
+
+
+def segments(df,level_series):
+    active=[]
+    for i,v in enumerate(level_series):
+        if int(v)>0:active.append(i)
+    if not active:return []
+    groups=[[active[0]]]
+    for i in active[1:]:
+        dt=(df.time.iloc[i]-df.time.iloc[groups[-1][-1]]).total_seconds()
+        if i==groups[-1][-1]+1 and dt<=5400:groups[-1].append(i)
+        else:groups.append([i])
+    out=[]
+    for g in groups:
+        peak=max(int(level_series.iloc[i]) for i in g)
+        best=next(i for i in g if int(level_series.iloc[i])==peak)
+        out.append({'start':df.time.iloc[g[0]],'end':df.time.iloc[g[-1]]+pd.Timedelta(hours=1),
+                    'peak_time':df.time.iloc[best],'level':peak})
     return out
 
-def radar_html(lat, lon):
-    return f"""
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8"/>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>
-  #map {{ height: 620px; width: 100%; border-radius: 14px; }}
-  .info {{ position:absolute; z-index:1000; background:white; padding:8px; border-radius:8px; top:10px; left:10px; font-family:Arial; font-size:13px; }}
-</style>
-</head>
-<body>
-<div id="map"></div>
-<div class="info">Radar pluie RainViewer — animation live</div>
-<script>
-var map = L.map('map', {{minZoom:5, maxZoom:10}}).setView([{lat}, {lon}], 7);
-L.tileLayer('https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
-    maxZoom: 19,
-    attribution: '&copy; OpenStreetMap'
-}}).addTo(map);
-L.marker([{lat}, {lon}]).addTo(map).bindPopup("Frasnes / Rèves").openPopup();
 
-fetch('https://api.rainviewer.com/public/weather-maps.json')
-.then(r => r.json())
-.then(apiData => {{
-    var frames = apiData.radar.past;
-    var host = apiData.host;
-    var i = frames.length - 1;
-    var radar = L.tileLayer(host + frames[i].path + '/256/{{z}}/{{x}}/{{y}}/2/1_1.png', {{
-        tileSize: 256, opacity: 0.65, zIndex: 10, attribution: 'RainViewer', minZoom: 5, maxZoom: 10
-    }}).addTo(map);
-    setInterval(function() {{
-        i = (i + 1) % frames.length;
-        map.removeLayer(radar);
-        radar = L.tileLayer(host + frames[i].path + '/256/{{z}}/{{x}}/{{y}}/2/1_1.png', {{
-            tileSize: 256, opacity: 0.65, zIndex: 10, attribution: 'RainViewer', minZoom: 5, maxZoom: 10
-        }}).addTo(map);
-    }}, 1200);
-}})
-.catch(err => console.log(err));
-</script>
-</body>
-</html>
-"""
+def heavy_rain_input(frame):
+    liquid = frame['liquid'] + frame['showers']
+    total_without_snow = frame['rain'].where(frame['snow'].eq(0))
+    return liquid.where(liquid.notna(), total_without_snow).clip(lower=0)
 
-# SIDEBAR
 
-def visual_weather_icon(code, precip=0, cloud=0, score_orage=0):
+def heavy_rain_levels(frame):
+    # Cumuls liquides sur des heures consécutives et documentées.
+    hourly = heavy_rain_input(frame).set_axis(pd.DatetimeIndex(frame.time)).asfreq('h')
+    accumulations = [hourly, hourly.rolling(6, min_periods=6).sum(), hourly.rolling(24, min_periods=24).sum()]
+    levels = pd.Series(0, index=hourly.index, dtype=int)
+    for level, thresholds in enumerate(RAIN_THRESHOLDS, 1):
+        checks = [data.gt(limit) if level == 3 else data.ge(limit)
+                  for data, limit in zip(accumulations, thresholds)]
+        exceeds = pd.concat(checks, axis=1)
+        levels = levels.mask(exceeds.any(axis=1), level)
+    return levels.reindex(frame.time).set_axis(frame.index)
+
+
+def analyze(datasets, rain_datasets):
+    events={k:[] for k,_,_ in EVENTS}
+    for model,df in datasets.items():
+        lv=event_from_frame(df)
+        for key, levels in lv.items():
+            for item in segments(df, levels):
+                events[key].append({'model': model, **item})
+    for model, frame in rain_datasets.items():
+        # Open-Meteo horodate les cumuls à la fin de chaque heure.
+        intervals = frame.assign(time=frame.time - pd.Timedelta(hours=1))
+        for item in segments(intervals, heavy_rain_levels(frame)):
+            events['pluie'].append({'model': model, **item})
+    return events
+
+
+def level_name(key, level):
+    return (FROST_LEVELS if key in FROST_KEYS else LEVELS)[level]
+
+
+def badge(key, level):
+    label = level_name(key, level)
+    klass=['none','low','mid','high','extreme'][level]
+    return f'<span class="pill pill-{klass}">{label}</span>'
+
+
+def short_time(t):return pd.Timestamp(t).strftime('%d/%m %Hh')
+
+
+def card(key,emoji,title,items,available):
+    if not items:
+        label='Données insuffisantes' if not available else 'Aucun signal détecté'
+        st.markdown(f'<div class="risk"><div class="top"><span class="name">{emoji} {title}</span>{badge(key, 0)}</div><div class="desc">{label} sur la période sélectionnée.</div></div>',unsafe_allow_html=True)
+        return
+    peak=max(items,key=lambda v:v['level'])
+    start=min(i['start'] for i in items);end=max(i['end'] for i in items)
+    names=sorted(set(i['model'] for i in items))
+    desc={'gel':'Température de l’air à 2 m. ' + FROST_CRITERIA,
+          'gel_sol':'Température de surface du sol. ' + FROST_CRITERIA,
+          'verglas':'Risque indicatif de surfaces glissantes ; pas une prévision directe de température de chaussée.',
+          'neige':'Chutes de neige prévues par au moins un modèle.',
+          'vent':'Rafales pouvant devenir dangereuses.',
+          'pluie':'Seuil local atteint à partir de 20 mm en 1 h ou 6 h, ou 25 mm en 24 h.',
+          'orage':'Signal orageux basé sur les codes météo disponibles ; pas une analyse CAPE/CIN.',
+          'brouillard':'Visibilité prévue si disponible ; sinon signal indicatif basé sur humidité, point de rosée et nuages bas.'}[key]
+    st.markdown(f'''<div class="risk"><div class="top"><span class="name">{emoji} {title}</span>{badge(key, peak['level'])}</div>
+    <div class="times">🕒 Début : <b>{short_time(start)}</b> &nbsp;·&nbsp; Pic : <b>{short_time(peak['peak_time'])}</b> &nbsp;·&nbsp; Fin : <b>{short_time(end)}</b></div>
+    <div class="desc">{html.escape(desc)}<br>Modèles signalant le risque : {html.escape(', '.join(names))}.</div></div>''',unsafe_allow_html=True)
+
+
+def mini(label,value,hint):
+    st.markdown(f'<div class="mini"><div class="label">{html.escape(label)}</div><div class="value">{html.escape(value)}</div><div class="hint">{html.escape(hint)}</div></div>',unsafe_allow_html=True)
+
+
+def locality_suggestions(query):
+    query = query.strip()
+    if len(query) < 2 or len(query) > 100:
+        return []
     try:
-        code = int(code)
-        precip = float(precip)
-        cloud = float(cloud)
-        score_orage = float(score_orage)
-    except Exception:
-        code, precip, cloud, score_orage = 3, 0, 80, 0
+        return [
+            (' · '.join(filter(None, (place.name, place.municipality, place.province))), place)
+            for place in search_localities(query)
+        ]
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        st.warning('Recherche de localités temporairement indisponible.')
+        return []
 
-    if score_orage >= 70 or code in [95, 96, 99]:
-        return "⛈️"
-    if precip >= 2 or code in [63, 65, 81, 82]:
-        return "🌧️"
-    if precip > 0.1 or code in [51, 53, 55, 61, 80]:
-        return "🌦️"
-    if code in [45, 48]:
-        return "🌫️"
-    if cloud >= 80 or code == 3:
-        return "☁️"
-    if cloud >= 35 or code in [1, 2]:
-        return "⛅"
-    return "☀️"
 
-def app_risk_color(score):
-    try:
-        score = float(score)
-    except Exception:
-        score = 0
+hero = st.empty()
+day_tab, summary_tab, graphs_tab, live_tab, radar_tab, public_tab, vigilance_tab, irm_tab = st.tabs(
+    ['🏠 Jour', '🗓️ Résumé 7j', '📈 Graphiques',
+     'En direct', 'Radar pluie', 'Avertissements', 'Vigilance locale', 'Alertes IRM']
+)
 
-    if score < 20:
-        return "#15803d"
-    if score < 40:
-        return "#ca8a04"
-    if score < 60:
-        return "#f97316"
-    if score < 80:
-        return "#dc2626"
-    return "#7c3aed"
+day_content = day_tab.empty()
+day_alerts = day_tab.container()
+day_controls = day_tab.container()
+with day_controls:
+    locality = st_searchbox(
+        locality_suggestions, label='Localité en Belgique',
+        placeholder='Ex. Namur ou 5000', debounce=350, edit_after_submit='option',
+        default_options=[('Frasnes-lez-Gosselies · Hainaut', DEFAULT_LOCALITY)],
+        key='locality_autocomplete',
+    ) or DEFAULT_LOCALITY
+    horizon = st.segmented_control('Période de vigilance et des avertissements', ['24 heures', '48 heures'],
+                                   default='24 heures', key='horizon')
+latitude, longitude = locality.latitude, locality.longitude
 
-def app_risk_label(score):
-    try:
-        score = float(score)
-    except Exception:
-        score = 0
+now = pd.Timestamp.now(tz=TZ)
+start = now.tz_convert('UTC').floor('h').tz_convert(TZ)
+hours = 24 if horizon == '24 heures' else 48
+end = start + pd.Timedelta(hours=hours)
+all_datasets = {}
+with st.spinner('Analyse des prévisions en cours…'):
+    for name, (endpoint, model) in MODELS.items():
+        try:
+            frame = open_model(endpoint, model, latitude, longitude)
+            if frame['temp'].notna().any():
+                all_datasets[name] = frame
+        except (ValueError, requests.RequestException, TypeError):
+            continue
 
-    if score < 20:
-        return "Faible"
-    if score < 40:
-        return "À surveiller"
-    if score < 60:
-        return "Significatif"
-    if score < 80:
-        return "Fort"
-    return "Sévère"
+def use_nearby_sky(observation, conditions):
+    # Overcast at a neighbouring station may be a different cloud field.
+    if observation and observation[0] == 3:
+        cloud = conditions.get('cloud', float('nan'))
+        if cloud < 70 or (pd.isna(cloud) and conditions.get('code') in (0, 1, 2)):
+            return None
+    return observation
 
-def safe_float(value, default=0):
-    try:
-        if pd.isna(value):
-            return default
-        return float(value)
-    except Exception:
-        return default
+
+def render_live_hero(current_time):
+    current_hour = current_time.tz_convert('UTC').floor('h').tz_convert(TZ)
+    hour_index = pd.DatetimeIndex([current_hour])
+    next_hour = current_hour + pd.Timedelta(hours=1)
+    sky_hour = current_hour
+    sky = ensemble([all_datasets[name] for name in CONDITION_MODELS if name in all_datasets],
+                   pd.DatetimeIndex([current_hour, next_hour]))
+    conditions = sky.loc[sky_hour]
+    has_sky_data = pd.notna(conditions.get('code')) or pd.notna(conditions.get('cloud'))
+    if not has_sky_data:
+        sky_hour = next_hour
+        conditions = sky.loc[sky_hour]
+    reports = belgian_reports()
+    is_reves_area = locality.name.casefold() in {'rèves', 'frasnes-lez-gosselies', 'les bons villers'}
+    def best_sky(observation):
+        if observation and observation[0] is not None and observation[0] > 3:
+            return observation
+        satellite = satellite_sky(latitude, longitude, current_time)
+        return satellite or use_nearby_sky(observation, conditions)
+
+    reves_observation = None
+    if is_reves_area:
+        reves_observation = nearby_observation(
+            [report for report in reports if report.get('icaoId') == 'EBCI'],
+            *REVES_COORDINATES, current_time, include_distance=False,
+        )
+        reves_observation = best_sky(reves_observation)
+        reves_sky = reves_banner_sky(reves_observation, current_time, sky_hour, conditions)
+        observation = None
+    else:
+        reves_sky = None
+        observation = best_sky(nearby_observation(reports, latitude, longitude, current_time))
+    reading = reves_reading() if is_reves_area else None
+    measured = None
+    if reading and pd.Timedelta(minutes=-2) <= current_time - reading[0] <= pd.Timedelta(minutes=30):
+        measured_at, temp, feel, feel_source, humidity = reading
+        if feel is None:
+            feel, _ = charleroi_feel(reports, temp, humidity, measured_at, current_time)
+        measured = measured_at, temp, feel, feel_source, ''
+    if not measured:
+        measured = closest_temperature(network_readings(), reports, latitude, longitude, current_time)
+
+    if measured:
+        measured_at, temp, feel, feel_source, station = measured
+        heading = f'Relevé du {measured_at.tz_convert(TZ):%d/%m à %H:%M}'
+        if station:
+            heading = f'{station} · {heading}'
+        if feel is None:
+            estimated = ensemble([all_datasets[name] for name in OPENING_MODELS if name in all_datasets],
+                                 hour_index).iloc[0]
+            feel = estimated.get('feel', float('nan'))
+            if pd.notna(feel):
+                feel_source = 'Estimation locale des modèles'
+        values = {'temp': temp, 'feel': feel, 'feel_source': feel_source}
+    else:
+        heading = f'Estimation locale · {current_hour:%d/%m à %H:%M}'
+        values = ensemble([all_datasets[name] for name in OPENING_MODELS if name in all_datasets],
+                          hour_index).iloc[0]
+    sunrise, sunset = daylight_times(latitude, longitude, current_time)
+    icon = render_forecast_hero(st, locality.name, heading, values, conditions, observation, sky_hour,
+                         reves_sky=reves_sky, night=not sunrise <= current_time < sunset,
+                         background=sky_background(current_time, sunrise, sunset))
+
+    sky_observation = reves_observation if is_reves_area else observation
+    return icon if sky_observation and sky_observation[0] is not None else None
+
+
+first_day = now.normalize()
+days = pd.date_range(first_day, periods=7, freq='D')
+week_index = pd.date_range(first_day, first_day + pd.DateOffset(days=7), freq='h')
+weekly_frames = [all_datasets[name] for name in WEEKLY_MODELS if name in all_datasets]
+week = ensemble(weekly_frames, week_index)
+_, forecast_fog = confirmed_fog_hours(weekly_frames, start)
+datasets = {}
+rain_datasets = {}
+for name in VIGILANCE_MODELS:
+    if name not in all_datasets:
+        continue
+    frame = all_datasets[name]
+    rain_window = frame.loc[(frame.time > start) & (frame.time <= end)].copy()
+    if not rain_window.empty:
+        rain_datasets[name] = rain_window
+    window = subset(frame, start, end)
+    if window['temp'].notna().any():
+        datasets[name] = window
+mode = 'Prudente'
+alerts = analyze(datasets, rain_datasets)
+peaks = {key: max((item['level'] for item in alerts[key]), default=0) for key, _, _ in EVENTS}
+max_level = max(peaks.values(), default=0)
+@st.fragment(run_every=60)
+def render_live_day():
+    current_time = pd.Timestamp.now(tz=TZ)
+    with hero.container():
+        observed_icon = render_live_hero(current_time)
+    with day_content.container():
+        render_day(week, current_time, latitude, longitude, observed_icon, weekly_frames)
+
+
+render_live_day()
+
+with day_alerts:
+    st.markdown(f'**{len(datasets)} source(s) active(s)** · Mis à jour à {now.strftime("%H:%M")} · Analyse sur {24 if horizon=="24 heures" else 48} h')
+    if max_level:
+        risks = ' · '.join(
+            f'{label} ({level_name(key, peaks[key]).lower()})'
+            for key, _, label in sorted(EVENTS, key=lambda event: -peaks[event[0]]) if peaks[key]
+        )
+        banner = st.error if max_level >= 3 else st.warning
+        banner(f'⚠️ **Risques à surveiller** : {risks}')
+    elif datasets:
+        st.success('✅ Aucun signal de danger détecté dans les paramètres actuellement disponibles.')
+    else:
+        st.info('Données insuffisantes pour évaluer la vigilance locale.')
 
 @st.fragment(run_every=60)
-def render_interface_app(avg_table, days=3, use_reves=True):
-    if avg_table is None or avg_table.empty:
-        st.warning("Aucune donnée disponible pour l'interface app.")
-        return
-
-    d0 = avg_table.copy()
-
-    needed_cols = [
-        "time", "weather_code", "precipitation", "cloud_cover", "score_orage",
-        "temperature_2m", "apparent_temperature", "wind_speed_10m",
-        "wind_gusts_10m", "relative_humidity_2m", "score_pluie_intense",
-        "risque_supercellule"
-    ]
-    for col in needed_cols:
-        if col not in d0.columns:
-            d0[col] = 0
-
-    now_row = d0.iloc[0]
-    icon = visual_weather_icon(
-        now_row.get("weather_code", 3),
-        now_row.get("precipitation", 0),
-        now_row.get("cloud_cover", 0),
-        now_row.get("score_orage", 0),
+def render_live_media():
+    minute = int(pd.Timestamp.now(tz=TZ).timestamp()) // 60
+    st.subheader('Températures mesurées en Belgique')
+    zoom = st.select_slider('Zoom de la carte', options=[100, 125, 150, 200, 250, 300],
+                            value=100, format_func=lambda value: f'{value} %', key='temperature_zoom')
+    map_class = 'temperature-map is-fit' if zoom == 100 else 'temperature-map'
+    st.markdown(
+        f'<div class="{map_class}" tabindex="0" role="region" aria-label="Carte des températures">'
+        f'<img src="{TEMPERATURE_MAP}?minute={minute}" alt="Températures mesurées en Belgique" '
+        f'loading="lazy" style="width:{zoom}%"></div>',
+        unsafe_allow_html=True,
     )
+    st.subheader('Webcam de Rèves')
+    st.markdown(
+        f'<img src="{REVES_WEBCAM}?minute={minute}" alt="Webcam de Rèves" loading="lazy" '
+        'style="display:block;width:100%;max-width:900px;height:auto;margin:auto">',
+        unsafe_allow_html=True,
+    )
+    st.caption('[Carte des températures](https://meteo-be.net/en/map-temperatures-in-belgium) · '
+               '[Webcam de Rèves](https://reves.meteo-be.net/) · Meteo-BE.net / BMCB')
 
-    description = now_row.get("temps", "variable")
-    sky_source = ""
-    if use_reves:
-        icon, description, sky_source = banner_sky(
-            LAT_DEFAULT, LON_DEFAULT, icon, description, icon == "☀️"
-        )
-    sky_note = f'<div class="app-sub">{sky_source}</div>' if sky_source else ""
-    risk = safe_float(now_row.get("score_orage", 0))
-    risk_color = app_risk_color(risk)
 
-    st.markdown("""
-    <style>
-    .app-card {
-        background: linear-gradient(135deg,#174ea6 0%,#1d4ed8 45%,#0f172a 100%);
-        border-radius:28px;
-        padding:26px;
-        color:white;
-        box-shadow:0 14px 35px rgba(0,0,0,.35);
-        margin-bottom:18px;
-    }
-    .app-title {
-        font-size:34px;
-        font-weight:800;
-        margin-bottom:6px;
-    }
-    .app-sub {
-        opacity:.85;
-        font-size:15px;
-    }
-    .app-temp {
-        font-size:70px;
-        line-height:.95;
-        font-weight:800;
-    }
-    .app-icon {
-        font-size:82px;
-        text-align:center;
-    }
-    .mini-card {
-        background:rgba(255,255,255,.12);
-        border:1px solid rgba(255,255,255,.20);
-        border-radius:18px;
-        padding:14px;
-        text-align:center;
-        color:white;
-    }
-    .hour-strip {
-        display:flex;
-        gap:10px;
-        overflow-x:auto;
-        padding-bottom:8px;
-    }
-    .hour-card {
-        min-width:92px;
-        background:#111827;
-        border:1px solid #263244;
-        border-radius:18px;
-        padding:12px 10px;
-        text-align:center;
-        color:white;
-    }
-    .hour-icon {
-        font-size:30px;
-    }
-    .day-row {
-        display:grid;
-        grid-template-columns:90px 52px 110px 90px 90px 90px 1fr;
-        gap:8px;
-        align-items:center;
-        background:#111827;
-        border:1px solid #263244;
-        border-radius:16px;
-        padding:10px 12px;
-        color:white;
-        margin-bottom:8px;
-    }
-    .risk-pill {
-        display:inline-block;
-        padding:5px 10px;
-        border-radius:999px;
-        font-weight:700;
-        color:white;
-        font-size:13px;
-    }
-    @media (max-width: 800px) {
-        .app-temp {font-size:52px;}
-        .app-title {font-size:28px;}
-        .day-row {
-            grid-template-columns:70px 42px 90px 80px;
-            font-size:13px;
-        }
-        .mini-card {
-            padding:10px;
-            font-size:12px;
-        }
-    }
-    </style>
-    """, unsafe_allow_html=True)
+with live_tab:
+    render_live_media()
 
-    heading, temperature, feel = banner_values(now_row, use_reves)
-    st.markdown(f"""
-    <div class="app-card">
-        <div class="app-title">Frasnes / Rèves</div>
-        <div class="app-sub">{heading}</div>
-        <div style="display:grid;grid-template-columns:1.3fr .7fr;gap:20px;align-items:center;margin-top:18px;">
-            <div>
-                <div class="app-temp">{temperature}</div>
-                <div style="font-size:20px;margin-top:6px;">{feel}</div>
-                <div style="font-size:17px;opacity:.9;margin-top:6px;">{description}</div>
-                {sky_note}
-            </div>
-            <div class="app-icon">{icon}</div>
-        </div>
-        <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:22px;">
-            <div class="mini-card"><b>Pluie</b><br>{safe_float(now_row.get("precipitation")):.1f} mm</div>
-            <div class="mini-card"><b>Vent</b><br>{safe_float(now_row.get("wind_speed_10m")):.0f} km/h</div>
-            <div class="mini-card"><b>Rafales</b><br>{safe_float(now_row.get("wind_gusts_10m")):.0f} km/h</div>
-            <div class="mini-card"><b>Humidité</b><br>{safe_float(now_row.get("relative_humidity_2m")):.0f} %</div>
-            <div class="mini-card"><b>Orage</b><br><span style="background:{risk_color};padding:4px 9px;border-radius:99px;">{risk:.0f}/100</span></div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
+with summary_tab:
+    render_summary(week, days, latitude, longitude, forecast_fog)
 
-    max_storm = safe_float(d0.head(24)["score_orage"].max())
-    max_gust = safe_float(d0.head(24)["wind_gusts_10m"].max())
-    max_rain = safe_float(d0.head(24)["score_pluie_intense"].max())
-    max_super = safe_float(d0.head(24)["risque_supercellule"].max())
-    max_risk = max(max_storm, max_rain, max_super)
-    banner_color = app_risk_color(max_risk)
-    banner_label = app_risk_label(max_risk)
+with graphs_tab:
+    render_charts(week.iloc[:-1], days)
 
-    st.markdown(f"""
-    <div style="background:{banner_color};color:white;border-radius:18px;padding:14px 18px;margin-bottom:18px;font-weight:700;">
-        ⚠️ Niveau vigilance 24h : {banner_label} — Orage {max_storm:.0f}/100 • Pluie intense {max_rain:.0f}/100 • Supercellule {max_super:.0f}/100 • Rafales max {max_gust:.0f} km/h
-    </div>
-    """, unsafe_allow_html=True)
+with radar_tab:
+    st.link_button('Ouvrir le radar de l’IRM', RADAR_URL)
+    iframe(RADAR_URL, height=600, scrolling=True)
 
-    st.subheader("⏰ Prochaines heures")
+with vigilance_tab:
+    st.markdown('<div class="section">Vue d’ensemble</div>',unsafe_allow_html=True)
+    min_temp,n_temp=choose_aggregate(datasets,'temp','min',mode,hours)
+    gust,n_gust=choose_aggregate(datasets,'gust','max',mode,hours)
+    rain,n_rain=choose_aggregate(datasets,'rain','sum',mode,hours)
+    max_snow,n_snow=choose_aggregate(datasets,'snow','sum',mode,hours)
+    c1,c2=st.columns(2)
+    with c1:mini('🌡️ Minimum (modèles actifs)',f'{min_temp:.1f} °C' if min_temp is not None else '—',f'{n_temp} modèle(s) · {mode.lower()}')
+    with c2:mini('💨 Rafales maximales',f'{gust:.0f} km/h' if gust is not None else '—',f'{n_gust} modèle(s)')
+    c3,c4=st.columns(2)
+    with c3:mini('🌧️ Cumul de précipitations',f'{rain:.1f} mm' if rain is not None else '—',f'{n_rain} modèle(s)')
+    with c4:mini('🌨️ Cumul neige (indicatif)',f'{max_snow:.1f} cm' if max_snow is not None else '—',f'{n_snow} modèle(s)')
+    st.caption('Les cumuls utilisent les modèles qui disposent de toutes les échéances de la période.')
 
-    hour_rows = list(d0.head(12).iterrows())
-    for start in range(0, len(hour_rows), 4):
-        cols = st.columns(4)
-        for col, (_, r) in zip(cols, hour_rows[start:start+4]):
-            h_icon = visual_weather_icon(
-                r.get("weather_code", 3),
-                r.get("precipitation", 0),
-                r.get("cloud_cover", 0),
-                r.get("score_orage", 0),
-            )
-            with col:
-                st.markdown(
-                    f"""
-                    <div style="background:#111827;border:1px solid #263244;border-radius:18px;
-                    padding:12px 10px;text-align:center;color:white;margin-bottom:10px;">
-                        <div style="opacity:.8;">{pd.to_datetime(r["time"]).strftime("%H:%M")}</div>
-                        <div style="font-size:30px;">{h_icon}</div>
-                        <div style="font-size:22px;font-weight:800;">{safe_float(r.get("temperature_2m")):.0f}°</div>
-                        <div style="font-size:12px;">💧 {safe_float(r.get("precipitation")):.1f} mm</div>
-                        <div style="font-size:12px;">💨 {safe_float(r.get("wind_gusts_10m")):.0f} km/h</div>
-                        <div style="height:5px;background:{app_risk_color(r.get("score_orage", 0))};
-                        border-radius:99px;margin-top:8px;"></div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
+    st.markdown('<div class="section">Avertissements prioritaires</div>',unsafe_allow_html=True)
+    ordered=sorted(EVENTS,key=lambda item:max((i['level'] for i in alerts[item[0]]),default=0),reverse=True)
+    for key,emoji,title in ordered:
+        available={'gel':'temp','gel_sol':'ground','verglas':'temp','neige':'snow','vent':'gust','pluie':'rain','orage':'code','brouillard':'visibility'}[key]
+        has_data=any(not series(df,available).empty for df in datasets.values())
+        if key == 'pluie':
+            has_data = any(not heavy_rain_input(df).dropna().empty for df in rain_datasets.values())
+        if key=='brouillard':
+            has_data=has_data or any(all(not series(df,c).empty for c in ('rh','dew','lowcloud')) for df in datasets.values())
+        card(key,emoji,title,alerts[key],has_data)
 
-    st.subheader("📅 Prochains jours")
+with irm_tab:
+    st.markdown('[Consulter les avertissements officiels de l’IRM](https://www.meteo.be/fr/meteo/avertissements)')
+    st.caption(f'Source · IRM via MeteoAlarm · niveau maximal sur la période sélectionnée ({hours} h)')
+    try:
+        feed = official_feed()
+        warnings_by_zone = {zone: current_warnings(entries, now, end, TZ) for zone, entries in feed.items()}
+    except (requests.RequestException, ParseError, ValueError):
+        warnings_by_zone = None
+        st.warning('Le flux officiel est temporairement indisponible. Consulte le site de l’IRM.')
+    overview = []
+    for zone in ZONES.values():
+        if warnings_by_zone is None:
+            indicator = '⚪ Indisponible'
+        else:
+            color = max((warning['Code'] for warning in warnings_by_zone[zone]),
+                        key=IRM_COLORS.index, default='Vert')
+            indicator = f'{COLOR_INDICATORS[color]} {color}'
+        overview.append({'Zone': zone, 'Vigilance': indicator})
+    st.dataframe(pd.DataFrame(overview), hide_index=True, use_container_width=True, height=390)
+    zones = list(ZONES.values())
+    if st.session_state.get('irm_locality') != locality:
+        st.session_state.irm_locality = locality
+        st.session_state.irm_selection_revision = st.session_state.get('irm_selection_revision', 0) + 1
+    default_zone = zones.index(locality.irm_zone) if locality.irm_zone in zones else None
+    zone = st.selectbox('Zone à consulter', zones, index=default_zone,
+                        key=f'irm_zone_{st.session_state.irm_selection_revision}')
+    if warnings_by_zone is not None and zone is not None:
+        warnings = warnings_by_zone[zone]
+        if warnings:
+            details = pd.DataFrame(warnings)
+            details['Code'] = details['Code'].map(lambda color: f'{COLOR_INDICATORS[color]} {color}')
+            st.dataframe(details, hide_index=True, use_container_width=True)
+        else:
+            st.info(f'{zone} · Aucun avertissement signalé sur la période.')
 
-    d = d0.copy()
-    d["date"] = pd.to_datetime(d["time"]).dt.date
-
-    daily = d.groupby("date", as_index=False).agg(
-        temp_min=("temperature_2m", "min"),
-        temp_max=("temperature_2m", "max"),
-        rain=("precipitation", "sum"),
-        gust=("wind_gusts_10m", "max"),
-        storm=("score_orage", "max"),
-        supercell=("risque_supercellule", "max"),
-        code=("weather_code", "first"),
-        cloud=("cloud_cover", "mean"),
-    ).head(days)
-
-    for _, r in daily.iterrows():
-        d_icon = visual_weather_icon(
-            r.get("code", 3),
-            r.get("rain", 0),
-            r.get("cloud", 0),
-            r.get("storm", 0),
-        )
-        c = app_risk_color(r.get("storm", 0))
-        label = app_risk_label(r.get("storm", 0))
-        st.markdown(f"""
-        <div class="day-row">
-            <div><b>{pd.to_datetime(r["date"]).strftime("%a")}</b><br>{pd.to_datetime(r["date"]).strftime("%d/%m")}</div>
-            <div style="font-size:32px;">{d_icon}</div>
-            <div><b>{safe_float(r["temp_min"]):.0f}° / {safe_float(r["temp_max"]):.0f}°C</b></div>
-            <div>💧 {safe_float(r["rain"]):.1f} mm</div>
-            <div>💨 {safe_float(r["gust"]):.0f} km/h</div>
-            <div>⛈️ {safe_float(r["storm"]):.0f}/100</div>
-            <div><span class="risk-pill" style="background:{c};">{label}</span></div>
-        </div>
-        """, unsafe_allow_html=True)
-
-    st.caption("Interface visuelle basée sur la moyenne multi-modèles. Les alertes restent indicatives et doivent être confirmées avec radar/observations.")
-
-st.sidebar.header("Réglages")
-
-if st.sidebar.button("🔄 Actualiser maintenant"):
-    st.cache_data.clear()
-    st.rerun()
-
-lat = st.sidebar.number_input("Latitude", value=LAT_DEFAULT, format="%.4f")
-lon = st.sidebar.number_input("Longitude", value=LON_DEFAULT, format="%.4f")
-days = st.sidebar.slider("Nombre de jours", 1, 7, 3)
-selected = st.sidebar.multiselect(
-    "Modèles",
-    list(MODELS.keys()),
-    default=[
-        "Best match Open-Meteo",
-        "AROME France HD",
-        "AROME France",
-        "ICON-D2",
-        "ICON-EU",
-        "HARMONIE KNMI",
-        "GFS Global",
-        "ECMWF IFS 0.4°"
-    ]
-)
-station = st.sidebar.selectbox("METAR officiel proche", list(METAR_STATIONS.keys()), index=0)
-st.sidebar.caption("Auto-refresh : 10 minutes. Les tableaux commencent à l’heure actuelle.")
-
-if not selected:
-    st.warning("Choisis au moins un modèle.")
-    st.stop()
-
-avg, all_models, errors = load_forecast(lat, lon, days, tuple(selected))
-
-if avg.empty:
-    st.error("Aucune donnée prévision reçue.")
-    st.write(errors)
-    st.stop()
-
-now_bxl = pd.Timestamp.now(tz="Europe/Brussels").tz_localize(None)
-future = avg[avg["time"] >= now_bxl]
-n = future.iloc[0] if not future.empty else avg.iloc[-1]
-
-avg_table = avg[avg["time"] >= now_bxl].copy()
-if avg_table.empty:
-    avg_table = avg.copy()
-
-all_models_table = all_models[all_models["time"] >= now_bxl].copy()
-if all_models_table.empty:
-    all_models_table = all_models.copy()
-
-st.caption(f"Valeurs principales prévues pour : {pd.to_datetime(n['time']).strftime('%d/%m/%Y %H:%M')}")
-
-st.caption(f"Modèles utilisés dans la moyenne : {all_models['modele'].nunique()} / {len(selected)}")
-
-if errors:
-    with st.expander("Modèles indisponibles ou erreurs API"):
-        st.write("Certains modèles peuvent être indisponibles selon l'échéance, la zone ou la variable demandée. Ils sont ignorés dans la moyenne.")
-        for e in errors:
-            st.write(e)
-
-c1,c2,c3,c4,c5,c6 = st.columns(6)
-c1.metric("Température prévue", f"{n.get('temperature_2m',0):.1f} °C")
-c2.metric("Ressenti prévu", f"{n.get('apparent_temperature',0):.1f} °C")
-c3.metric("Pluie prévue", f"{n.get('precipitation',0):.1f} mm")
-c4.metric("Vent prévu", f"{n.get('wind_speed_10m',0):.0f} km/h")
-c5.metric("Rafales prévues", f"{n.get('wind_gusts_10m',0):.0f} km/h")
-c6.metric("Score orage", f"{n.get('score_orage',0):.0f}/100")
-
-alerts = alert_level(n)
-if alerts:
-    st.warning(" | ".join([f"{a[0]} — {a[1]}" for a in alerts]))
-else:
-    st.success("Pas d’alerte forte selon les seuils actuels.")
-
-tab0, tab_app, tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
-    "📡 Observé Rèves","📱 Interface App","🌤️ Météo complète","⛈️ Orages","🌧️ Radar","🛩️ METAR","📅 Résumé","📈 Graphiques","🧪 Par modèle"
-])
-
-with tab0:
-    components.iframe(REVES_URL, height=850, scrolling=True)
-
-with tab_app:
-    render_interface_app(avg_table, days, use_reves=(lat, lon) == (LAT_DEFAULT, LON_DEFAULT))
-
-with tab1:
-    cols = ["time","temps","type_nuages","temperature_2m","apparent_temperature","precipitation","precipitation_probability","cloud_cover","cloud_cover_low","cloud_cover_mid","cloud_cover_high","ensoleillement_score","wind_speed_10m","wind_gusts_10m","direction_vent","wind_direction_10m","relative_humidity_2m","dew_point_2m","pressure_msl","visibility","uv_index"]
-    st.dataframe(display_table(avg_table[[c for c in cols if c in avg_table.columns]], 1), use_container_width=True, hide_index=True)
-    st.download_button("Télécharger CSV", avg_table.to_csv(index=False).encode("utf-8"), "meteo_orages_frasnes_reves.csv", "text/csv")
-
-with tab2:
-    cols = ["time","score_orage","score_pluie_intense","score_grele","grele_estimee_cm","score_tornade_approximatif","risque_downburst","risque_supercellule","cape","freezing_level_height","wind_gusts_10m","dew_point_2m","precipitation"]
-    score_cols = ["score_orage","score_pluie_intense","score_grele","score_tornade_approximatif","risque_downburst","risque_supercellule"]
-
-    display_df = avg_table[[c for c in cols if c in avg_table.columns]].copy()
-    display_df = format_score_columns(display_df, score_cols)
-    display_df = display_table(display_df, 1)
-
-    styled = display_df.style
-    for c in score_cols:
-        if c in display_df.columns:
-            styled = styled.map(color_score, subset=[c])
-
-    st.dataframe(styled, use_container_width=True, hide_index=True)
-    st.info("🟢 faible | 🟡 modéré | 🟠 soutenu | 🔴 fort | 🟣 sévère")
-
-with tab3:
-    components.html(radar_html(lat, lon), height=660)
-
-with tab4:
-    metar, err = fetch_metar(METAR_STATIONS[station])
-    if err:
-        st.warning(err)
+with public_tab:
+    st.subheader('Bulletin d’avertissements')
+    if locality.irm_zone:
+        st.caption(f'Zone IRM de la localité · {locality.irm_zone}')
+    st.caption('Vigilance locale calculée à partir des modèles.')
+    public_text = make_public_bulletin(alerts, start, end, locality.name)
+    if not any(not frame.empty for frame in datasets.values()):
+        st.info('Données insuffisantes pour préparer le bulletin.')
+    elif public_text is None:
+        st.info('Aucun risque détecté sur la période avec les données disponibles.')
     else:
-        metar_card(metar)
-    st.caption("METAR = observation aviation proche, utile mais moins locale que Rèves.")
+        title, rest = public_text.split('\n\n', 1)
+        place, body = rest.split('\n\n', 1)
+        with st.container(key='bulletin_card'):
+            st.markdown(
+                f'<div class="bulletin-title">{html.escape(title)}</div>'
+                f'<div class="bulletin-body">{html.escape(place)}<br><br>{html.escape(body)}</div>',
+                unsafe_allow_html=True,
+            )
+        st.download_button('Télécharger le bulletin public (.txt)', data=public_text,
+                           file_name='bulletin_avertissements.txt', mime='text/plain')
 
-with tab5:
-    ds = daily_summary(avg_table)
-    # Garder uniquement les jours où au moins une vraie température est disponible
-    if "temp_max" in ds.columns:
-        ds = ds[pd.to_numeric(ds["temp_max"], errors="coerce").notna()]
-    ds = ds.head(days)
-    st.dataframe(display_table(ds, 1), use_container_width=True, hide_index=True)
 
-with tab6:
-    st.subheader("Température et ressenti")
-    st.line_chart(avg_table.set_index("time")[["temperature_2m","apparent_temperature"]])
-    st.subheader("Pluie, vent et rafales")
-    st.line_chart(avg_table.set_index("time")[["precipitation","wind_speed_10m","wind_gusts_10m"]])
-    st.subheader("Scores convectifs")
-    st.line_chart(avg_table.set_index("time")[["score_orage","score_grele","score_tornade_approximatif","risque_downburst","risque_supercellule"]])
-
-with tab7:
-    cols = ["time","modele","temperature_2m","apparent_temperature","precipitation","wind_gusts_10m","direction_vent","wind_direction_10m","dew_point_2m","pressure_msl","cape","freezing_level_height","score_orage","score_grele","score_tornade_approximatif","risque_downburst","risque_supercellule"]
-    st.dataframe(display_table(all_models_table[[c for c in cols if c in all_models_table.columns]], 1), use_container_width=True, hide_index=True)
-st.divider()
-st.caption("© 2026 David Vergucht")
+st.markdown('<div class="note" style="text-align:center;margin-top:30px;padding-top:17px;border-top:1px solid #8b9aad33">Données météo : Open-Meteo. Modèles selon disponibilité.<br>© 2026 David Vergucht — Tous droits réservés.<br>Outil indicatif : ne remplace pas les avertissements officiels de l’IRM.</div>',unsafe_allow_html=True)
