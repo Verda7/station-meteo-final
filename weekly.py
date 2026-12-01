@@ -163,6 +163,23 @@ def summary_icon(code, icon, label, night=False):
     return weather_icon(icon, label, asset)
 
 
+DAY_PERIOD_ICONS = {
+    3: ('tres_nuageux', 'Très nuageux'),
+    51: ('bruine', 'Bruine'),
+    53: ('bruine', 'Bruine'),
+    55: ('bruine', 'Bruine'),
+    61: ('pluie_faible', 'Pluie faible'),
+    63: ('pluie_moderee', 'Pluie modérée'),
+    65: ('pluie_forte', 'Pluie forte'),
+    80: ('pluie_faible', 'Averses faibles'),
+    81: ('pluie_moderee', 'Averses modérées'),
+    82: ('pluie_forte', 'Averses fortes'),
+    95: ('orage', 'Orage'),
+    96: ('orage', 'Orage avec grêle'),
+    99: ('orage', 'Orage avec grêle'),
+}
+
+
 def period_summary_icon(hours, start, end, sunrise, sunset, fog, *, representative=False, station_style=False):
     fog_count = 0 if fog is None else ((fog >= start) & (fog < end)).sum()
     if fog_count and (not representative or 2 * fog_count >= (end - start) / pd.Timedelta(hours=1)):
@@ -193,6 +210,9 @@ def period_summary_icon(hours, start, end, sunrise, sunset, fog, *, representati
     icon, label = weather(code, night=night)
     if station_style and code == 3:
         return weather_icon(icon, label, 'tres_nuageux')
+    if not station_style and code in DAY_PERIOD_ICONS:
+        asset, label = DAY_PERIOD_ICONS[code]
+        return weather_icon(icon, label, asset)
     return summary_icon(code, icon, label, night)
 
 
