@@ -5,13 +5,15 @@ from __future__ import annotations
 import html
 import math
 from datetime import timezone
+from pathlib import Path
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 import streamlit as st
 from streamlit.components.v1 import iframe
 from streamlit_searchbox import st_searchbox
-from weekly import (confirmed_fog_hours, ensemble, fog_levels, hero as render_forecast_hero,
+from weekly import (confirmed_fog_hours, day_cloud_condition, ensemble, fog_levels, hero as render_forecast_hero,
                     render_charts, render_day, render_summary)
 from localities import DEFAULT_LOCALITY, search_localities
 from observations import (belgian_reports, charleroi_feel, closest_temperature,
@@ -49,7 +51,7 @@ WEEKLY_MODELS = ('AROME France HD', 'ICON-D2', 'ECMWF IFS 9 km', 'ECMWF IFS 0,25
 VIGILANCE_MODELS = tuple(name for name in WEEKLY_MODELS if name != 'ECMWF IFS 9 km')
 # Minimum local inspiré des cumuls de référence de l’IRM, en mm sur 1 h, 6 h et 24 h.
 RAIN_THRESHOLDS = ((20, 20, 25), (31, 41, 51), (50, 60, 100))
-RADAR_URL = 'https://www.meteo.be/fr/meteo/previsions/precipitations'
+WINDY_EMBED_URL = 'https://embed.windy.com/embed.html'
 TEMPERATURE_MAP = 'https://maps.meteo-be.net/temperature/recent/bel-m/_latest.fr.png'
 REVES_WEBCAM = 'https://cams.meteo-be.net/reves/default/_latest.jpg'
 PARAMS = {
@@ -99,8 +101,8 @@ CSS = '''
 .weather-icon img{width:100%;height:100%;object-fit:contain}
 .fog-sun{position:relative;display:block;width:100%;height:100%}
 .fog-sun img{position:absolute;height:auto}
-.fog-sun img:first-child{width:62%;top:0;right:0}
-.fog-sun img:last-child{width:79%;bottom:0;left:0}
+.fog-sun img:first-child{width:84%;top:-5%;left:8%}
+.fog-sun img:last-child{width:100%;height:38%;bottom:-2%;left:0;object-fit:fill}
 .weather-with-sun{position:relative;display:block;width:100%;height:100%;line-height:1}
 .weather-with-sun img.sun-badge{position:absolute;width:52%;height:52%;top:-12%;right:-10%}
 .moon-cloud{position:relative;width:1em;height:1em;display:inline-block;line-height:1}
@@ -191,10 +193,144 @@ CSS = '''
     font-size: 16px;
     line-height: 1.58;
 }
+
+.st-key-day_view_controls [data-testid="stHorizontalBlock"] {flex-wrap: nowrap}
+.st-key-day_view_controls [data-testid="stColumn"] {min-width: 0; flex-shrink: 1}
+.st-key-day_view_controls [data-testid="stColumn"]:last-child {flex: 0 0 max-content}
+.st-key-day_view_controls button {white-space: nowrap}
+@media (max-width: 520px) {
+    .st-key-day_view_controls [data-testid="stHorizontalBlock"] {gap: .5rem}
+    .st-key-day_view_controls [data-testid="stColumn"]:first-child {flex: 1 1 0; width: auto}
+    .st-key-day_view_controls [data-testid="stColumn"]:last-child {width: auto}
+    .st-key-day_view_controls button {padding-inline: .5rem}
+}
 </style>
 '''
+LIGHT_THEME_CSS = '''
+<style>
+[data-testid="stAppViewContainer"] {
+    background: #f5f8fc;
+    color: #17283e;
+    color-scheme: light;
+}
+[data-testid="stMain"] :is([data-testid="stMarkdownContainer"], [data-testid="stHeading"],
+    [data-testid="stWidgetLabel"], [data-testid="stSpinner"], [data-testid="stSlider"],
+    [data-testid="stMetricLabel"], [data-testid="stMetricValue"]) {
+    color: #17283e;
+}
+[data-testid="stMain"] :is([data-testid="stMarkdownContainer"], [data-testid="stHeading"],
+    [data-testid="stWidgetLabel"], [data-testid="stSpinner"]) > :is(p, h1, h2, h3, h4, ol, ul, blockquote) {
+    color: inherit;
+}
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {
+    color: #46576c;
+    opacity: 1;
+}
+[data-testid="stMain"] :is([data-testid="stMarkdownContainer"], [data-testid="stCaptionContainer"]) a {
+    color: #174e90;
+    text-decoration: underline;
+}
+[data-testid="stMain"] [data-baseweb="tab"] {color: #17283e}
+[data-testid="stMain"] [data-baseweb="tab"] p {color: inherit}
+[data-testid="stMain"] [data-baseweb="tab"][aria-selected="true"] {color: #a32d43}
+[data-testid="stMain"] [data-baseweb="tab-list"] {background: #f5f8fc}
+[data-testid="stMain"] :is(.stButton button, .stDownloadButton button, .stLinkButton a,
+    [data-testid="stSegmentedControl"] button, [data-baseweb="select"] > div) {
+    background: #fff;
+    color: #17283e;
+    border-color: #8398b0;
+}
+[data-testid="stMain"] :is(.stButton button, .stDownloadButton button, .stLinkButton a,
+    [data-testid="stSegmentedControl"] button, [data-baseweb="select"]) :is(p, svg, input) {
+    color: inherit;
+}
+[data-testid="stMain"] [data-testid="stSegmentedControl"] button:is([aria-checked="true"], [aria-pressed="true"]) {
+    background: #dceafe;
+    color: #173a68;
+    border-color: #4774aa;
+}
+[data-testid="stMain"] :is(.stButton button, .stDownloadButton button, .stLinkButton a,
+    [data-testid="stSegmentedControl"] button):hover {
+    color: #173a68;
+    border-color: #4774aa;
+    background: #e6effc;
+}
+[data-testid="stMain"] [data-testid="stSlider"] [role="slider"] {
+    color: #17283e;
+}
+[data-testid="stAlert"] {--alert-text: #173f68; --alert-background: #dfedfb}
+[data-testid="stAlert"]:has([data-testid="stAlertContentSuccess"]) {
+    --alert-text: #16533c; --alert-background: #dff3e8;
+}
+[data-testid="stAlert"]:has([data-testid="stAlertContentWarning"]) {
+    --alert-text: #60430b; --alert-background: #fff0cd;
+}
+[data-testid="stAlert"]:has([data-testid="stAlertContentError"]) {
+    --alert-text: #862439; --alert-background: #fbe4e9;
+}
+[data-testid="stAlert"] [data-baseweb="notification"] {
+    color: var(--alert-text);
+    background-color: var(--alert-background);
+}
+[data-testid="stMain"] [data-testid="stAlert"] :is([data-testid="stMarkdownContainer"], p, svg) {
+    color: var(--alert-text);
+}
+[data-testid="stMain"] .risk, [data-testid="stMain"] .mini {
+    background: #fff;
+    border-color: #b6c4d5;
+}
+.pill-none{color:#17624b}.pill-low{color:#184e7c}.pill-mid{color:#735211}
+.pill-high{color:#8e391b}.pill-extreme{color:#992e48}
+
+/* Streamlit's segmented control can render as a button group. */
+.st-key-day_view_controls .st-key-horizon :is(button, [role="radio"], [role="checkbox"]),
+.st-key-day_view_controls :is([data-testid="stButtonGroup"], [data-testid="stSegmentedControl"])
+    :is(button, [role="radio"], [role="checkbox"]) {
+    color: #17283e !important;
+    background: #fff !important;
+    border-color: #8398b0 !important;
+}
+.st-key-day_view_controls :is(.st-key-horizon, [data-testid="stButtonGroup"], [data-testid="stSegmentedControl"])
+    :is(button, [role="radio"], [role="checkbox"]) :is(p, span) {
+    color: inherit !important;
+}
+.st-key-day_view_controls :is(.st-key-horizon, [data-testid="stButtonGroup"], [data-testid="stSegmentedControl"])
+    :is([aria-pressed="true"], [aria-checked="true"], [aria-selected="true"],
+        [data-testid="stBaseButton-pillsActive"], [data-testid="stBaseButton-segmented_controlActive"]) {
+    color: #173a68 !important;
+    background: #dceafe !important;
+    border-color: #4774aa !important;
+}
+.st-key-day_view_controls :is(.st-key-horizon, [data-testid="stButtonGroup"], [data-testid="stSegmentedControl"])
+    :is(button, [role="radio"], [role="checkbox"]):focus-visible {
+    outline: 2px solid #174e90;
+    outline-offset: -2px;
+}
+[data-testid="stMain"] :is([data-testid="stAlertContentWarning"], [data-testid="stAlertContentError"]) {
+    color: var(--alert-text, #60430b) !important;
+    background-color: var(--alert-background, #fff0cd);
+}
+[data-testid="stMain"] [data-testid="stAlert"] :is(
+    [data-baseweb="notification"], [data-testid="stAlertContainer"], [role="alert"]
+) {
+    color: var(--alert-text) !important;
+    background-color: var(--alert-background) !important;
+}
+[data-testid="stMain"] [data-testid="stAlert"] :is(p, strong, b, span, svg, a) {
+    color: var(--alert-text) !important;
+    opacity: 1;
+}
+</style>
+'''
+
 st.set_page_config(page_title='Météo Alertes | Belgique',page_icon='⚠️',layout='wide')
-st.markdown(CSS,unsafe_allow_html=True)
+if 'light_background' not in st.session_state:
+    st.session_state.light_background = False
+st.markdown(CSS + (LIGHT_THEME_CSS if st.session_state.light_background else ''), unsafe_allow_html=True)
+
+
+def toggle_background():
+    st.session_state.light_background = not st.session_state.light_background
 
 
 def make_public_bulletin(alerts, start, end, locality_label):
@@ -464,8 +600,11 @@ def locality_suggestions(query):
 
 
 hero = st.empty()
-day_tab, summary_tab, graphs_tab, live_tab, radar_tab, public_tab, vigilance_tab, irm_tab = st.tabs(
-    ['🏠 Jour', '🗓️ Résumé 7j', '📈 Graphiques',
+(
+    day_tab, forecast_tab, summary_tab, graphs_tab, live_tab, radar_tab,
+    public_tab, vigilance_tab, irm_tab,
+) = st.tabs(
+    ['🏠 Jour', 'Prévisions', '🗓️ Résumé 7j', '📈 Graphiques',
      'En direct', 'Radar pluie', 'Avertissements', 'Vigilance locale', 'Alertes IRM']
 )
 
@@ -479,8 +618,18 @@ with day_controls:
         default_options=[('Frasnes-lez-Gosselies · Hainaut', DEFAULT_LOCALITY)],
         key='locality_autocomplete',
     ) or DEFAULT_LOCALITY
-    horizon = st.segmented_control('Période de vigilance et des avertissements', ['24 heures', '48 heures'],
-                                   default='24 heures', key='horizon')
+    with st.container(key='day_view_controls'):
+        horizon_column, background_column = st.columns([3, 1], vertical_alignment='bottom')
+        with horizon_column:
+            horizon = st.segmented_control(
+                'Période de vigilance et des avertissements', ['24 heures', '48 heures'], default='24 heures', key='horizon',
+                format_func=lambda value: value.replace('heures', 'h'),
+            )
+        with background_column:
+            st.button(
+                'Fond sombre' if st.session_state.light_background else 'Fond clair',
+                key='background_toggle', on_click=toggle_background,
+            )
 latitude, longitude = locality.latitude, locality.longitude
 
 now = pd.Timestamp.now(tz=TZ)
@@ -520,11 +669,37 @@ def render_live_hero(current_time):
         conditions = sky.loc[sky_hour]
     reports = belgian_reports()
     is_reves_area = locality.name.casefold() in {'rèves', 'frasnes-lez-gosselies', 'les bons villers'}
+    sunrise, sunset = daylight_times(latitude, longitude, current_time)
+    sky_sunrise, sky_sunset = daylight_times(*REVES_COORDINATES, current_time) if is_reves_area else (sunrise, sunset)
+    sky_night = not sky_sunrise <= current_time < sky_sunset
+
     def best_sky(observation):
         if observation and observation[0] is not None and observation[0] > 3:
             return observation
-        satellite = satellite_sky(latitude, longitude, current_time)
-        return satellite or use_nearby_sky(observation, conditions)
+        satellite = satellite_sky(latitude, longitude, current_time, night=sky_night)
+        selected = satellite or use_nearby_sky(observation, conditions)
+        cloud = conditions.get('cloud', float('nan'))
+        if sky_night and selected and selected[0] in (0, 1, 2, 3) and pd.notna(cloud):
+            code, label = day_cloud_condition(cloud)
+            if label == 'Couvert' and (selected[0] < 3 or selected[1] == 'Très nuageux'):
+                return code, label, 'Estimation des modèles locaux'
+        if not sky_night and pd.notna(cloud):
+            code, label = day_cloud_condition(cloud)
+            if satellite:
+                if satellite[0] >= 2 or code < 2:
+                    return satellite
+            elif not observation or observation[0] not in (0, 1, 2, 3):
+                return selected
+            return code, label, 'Estimation des modèles locaux'
+        if selected and selected[0] in (0, 1):
+            if cloud >= 70:
+                label = 'Couvert' if cloud >= 90 else 'Très nuageux'
+                return 3, label, 'Estimation des modèles locaux'
+            if cloud >= 40 or (pd.isna(cloud) and conditions.get('code') in (2, 3)):
+                return 2, 'Partiellement nuageux', 'Estimation des modèles locaux'
+            if satellite and observation and observation[0] in (2, 3):
+                return 2, 'Partiellement nuageux', 'Satellite et observation voisine'
+        return selected
 
     reves_observation = None
     if is_reves_area:
@@ -564,7 +739,6 @@ def render_live_hero(current_time):
         heading = f'Estimation locale · {current_hour:%d/%m à %H:%M}'
         values = ensemble([all_datasets[name] for name in OPENING_MODELS if name in all_datasets],
                           hour_index).iloc[0]
-    sunrise, sunset = daylight_times(latitude, longitude, current_time)
     icon = render_forecast_hero(st, locality.name, heading, values, conditions, observation, sky_hour,
                          reves_sky=reves_sky, night=not sunrise <= current_time < sunset,
                          background=sky_background(current_time, sunrise, sunset))
@@ -646,6 +820,21 @@ def render_live_media():
 with live_tab:
     render_live_media()
 
+with forecast_tab:
+    try:
+        forecast_text = Path(__file__).with_name('previsions.txt').read_text(encoding='utf-8-sig').strip()
+    except (OSError, UnicodeError):
+        forecast_text = ''
+    if forecast_text:
+        escaped_forecast = html.escape(forecast_text).replace('\n', '&#10;')
+        st.markdown(
+            '<div style="white-space: pre-wrap; overflow-wrap: anywhere;">'
+            f'{escaped_forecast}</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.info('Aucun bulletin publié pour le moment.')
+
 with summary_tab:
     render_summary(week, days, latitude, longitude, forecast_fog)
 
@@ -653,8 +842,17 @@ with graphs_tab:
     render_charts(week.iloc[:-1], days)
 
 with radar_tab:
-    st.link_button('Ouvrir le radar de l’IRM', RADAR_URL)
-    iframe(RADAR_URL, height=600, scrolling=True)
+    radar_query = urlencode({
+        'type': 'map',
+        'location': 'coordinates',
+        'lat': latitude,
+        'lon': longitude,
+        'zoom': 8,
+        'overlay': 'radar',
+        'level': 'surface',
+        'marker': 'true',
+    })
+    iframe(f'{WINDY_EMBED_URL}?{radar_query}', height=600)
 
 with vigilance_tab:
     st.markdown('<div class="section">Vue d’ensemble</div>',unsafe_allow_html=True)
