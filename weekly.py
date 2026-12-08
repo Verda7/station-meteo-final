@@ -112,18 +112,8 @@ def weather_icon(symbol, label, asset=None, *, with_sun=False, faint_sun=False):
     title = html.escape(label)
     if label == FREEZING_LABEL:
         asset = 'precipitations_verglacantes'
-        # Keep the banner usable if the separate PNG has not been deployed.
-        symbol = (
-            '<span aria-hidden="true" style="position:relative;display:inline-block;line-height:1">'
-            '🌧️<span style="position:absolute;right:0;bottom:0;font-size:.48em">⚠️</span></span>'
-        )
     if asset:
-        try:
-            artwork = station_icon(asset)
-        except FileNotFoundError:
-            pass
-        else:
-            symbol = f'<img src="data:image/png;base64,{artwork}" alt="">'
+        symbol = f'<img src="data:image/png;base64,{station_icon(asset)}" alt="">'
     if with_sun:
         sun = station_icon('ciel_clair')
         symbol = (
