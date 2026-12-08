@@ -11,6 +11,8 @@ import streamlit as st
 from solar_display import daylight_times, veil_icon, veiled_sky
 
 DAYS = ('Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam', 'Dim')
+FREEZING_CODES = (56, 57, 66, 67)
+FREEZING_LABEL = 'Précipitations verglaçantes'
 
 
 def ensemble(frames, index):
@@ -38,6 +40,7 @@ def weather(code, night=False):
         return '🌤️', label
     if code == 3: return '☁️', 'Couvert'
     if code <= 48: return '🌫️', 'Brouillard'
+    if code in FREEZING_CODES: return '🌧️', FREEZING_LABEL
     if 71 <= code <= 77 or code in (85, 86): return '🌨️', 'Neige'
     if code >= 95: return '⛈️', 'Orage'
     return '🌧️', 'Précipitations'
@@ -55,8 +58,8 @@ def station_condition(row):
         return 48 if code == 48 else 45, 'brouillard', 'Brouillard givrant' if code == 48 else 'Brume / brouillard possible'
     if code in (95, 96, 99):
         return code, 'orage', {95: 'Orage', 96: 'Orage avec grêle', 99: 'Orage violent'}[code]
-    if code in (56, 57, 66, 67):
-        return code, 'pluie_faible', 'Précipitations verglaçantes'
+    if code in FREEZING_CODES:
+        return code, None, FREEZING_LABEL
     if code in (71, 73, 75, 77, 85, 86):
         return code, None, weather(code)[1]
     if code in (51, 53, 55) and not rain >= 1:
@@ -108,7 +111,12 @@ def whole_degrees(value):
 def weather_icon(symbol, label, asset=None, *, with_sun=False, faint_sun=False):
     title = html.escape(label)
     if asset:
-        symbol = f'<img src="data:image/png;base64,{station_icon(asset)}" alt="">'
+        try:
+            artwork = station_icon(asset)
+        except FileNotFoundError:
+            pass
+        else:
+            symbol = f'<img src="data:image/png;base64,{artwork}" alt="">'
     if with_sun:
         sun = station_icon('ciel_clair')
         symbol = (
@@ -507,8 +515,8 @@ def summary_period_icon(hours, start, end, sunrise, sunset, fog):
     has_clear_spells = sunshine >= 45 * 60
     if codes.ge(95).any():
         return weather_icon('⛈️', 'Orages', 'orage', with_sun=has_clear_spells)
-    if codes.isin([56, 57, 66, 67]).any():
-        return weather_icon('🌧️', 'Précipitations verglaçantes', with_sun=has_clear_spells)
+    if codes.isin(FREEZING_CODES).any():
+        return weather_icon('🌧️', FREEZING_LABEL, with_sun=has_clear_spells)
     # Total precipitation includes snowfall. Require liquid and snow in the same hour.
     liquid = amounts.reindex(columns=['liquid', 'showers']).sum(axis=1, min_count=1)
     snow = amounts.get('snow', pd.Series(float('nan'), index=amounts.index))
